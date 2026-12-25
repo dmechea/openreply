@@ -32,6 +32,7 @@ import {
 } from "@/lib/inbox/conversations";
 import { MetaApiError, TokenExpiredError } from "@/lib/meta/client";
 import { findAccountPost, listRecentPosts } from "@/lib/instagram/recent-posts";
+import { readPostResults } from "@/lib/reports/post-results";
 import { ZernioApiError } from "@/lib/zernio/client";
 import type { McpCaller } from "@/lib/oauth/connections";
 import { listWorkspaceInstagramAccounts, resolveInstagramAccount } from "@/lib/mcp/accounts";
@@ -354,6 +355,23 @@ export async function createMcpServer(
           posts: await listRecentPosts(selected, input.limit ?? 25),
         }))
       )
+  );
+
+  server.registerTool(
+    "get_results",
+    {
+      description:
+        "How recent posts and reels are doing, newest first: views, reach, likes, comments, saves (saved) and shares so far, with the account's follower count now. A number Instagram does not give is null, not zero.",
+      inputSchema: z
+        .object({
+          instagramAccount,
+          limit: z.number().int().min(1).max(50).optional().describe("How many posts, default 25"),
+        })
+        .strict(),
+      annotations: READ_INSTAGRAM,
+    },
+    async (input) =>
+      run(() => forAccount(input.instagramAccount, (selected) => readPostResults(selected, input.limit ?? 25)))
   );
 
   server.registerTool(

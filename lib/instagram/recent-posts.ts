@@ -5,7 +5,7 @@ import { getAllUserMedia, getUserMedia } from "./read-content";
 // The dashboard's post picker offers up to this much of an account's library.
 const POST_PICKER_LIBRARY = 300;
 
-function postType(mediaType: string, productType?: string) {
+export function postType(mediaType: string, productType?: string) {
   if (productType === "REELS") return "reel";
   if (mediaType === "VIDEO") return "video";
   if (mediaType === "CAROUSEL_ALBUM") return "carousel";

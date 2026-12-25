@@ -64,6 +64,8 @@ export function createFakeInstagram() {
   const sends: { accountId: string; recipientId: string; text: string }[] = [];
   const requests: { method: string; url: string }[] = [];
   const sendOutcomes: SendOutcome[] = [];
+  const insights = new Map<string, Record<string, number> | "denied">();
+  const followerCounts = new Map<string, number>();
   const mediaReadHooks: (() => unknown)[] = [];
   let counter = 0;
 
@@ -249,6 +251,20 @@ export function createFakeInstagram() {
       const limit = Number(url.searchParams.get("limit") ?? 25);
       return json({ data: (media.get(account.id) ?? []).slice(0, limit) });
     }
+    if (request.method === "GET" && objectId === "me" && !edge) {
+      const followers = followerCounts.get(account.id);
+      if (followers === undefined) return graphError(400, 100, "Unsupported get request");
+      return json({ id: account.id, username: account.username, followers_count: followers });
+    }
+    if (request.method === "GET" && edge === "insights" && objectId !== account.id) {
+      const values = insights.get(objectId);
+      if (!values || values === "denied") return graphError(400, 10, "Application does not have permission for this action");
+      const asked = url.searchParams.get("metric")?.split(",") ?? [];
+      const unknown = asked.find((name) => name !== "total_interactions" && !(name in values));
+      if (unknown) return graphError(400, 100, `The Media Insights API does not support the ${unknown} metric for this media product type`);
+      return json({ data: asked.map((name) => ({ name, values: [{ value: values[name] ?? 0 }] })) });
+    }
+    if (request.method === "GET" && edge === "insights") return json({ data: [] });
     if (request.method === "GET" && edge === "conversations" && objectId === account.id) {
       return listConversations(account);
     }
@@ -321,6 +337,15 @@ export function createFakeInstagram() {
 
     addMedia(accountId: string, items: InstagramMedia[]) {
       media.set(accountId, items);
+    },
+
+    /** A post's numbers, or "denied" for one Instagram refuses. A metric left out is one it does not support for that post. */
+    setInsights(mediaId: string, values: Record<string, number> | "denied") {
+      insights.set(mediaId, values);
+    },
+
+    setFollowers(accountId: string, count: number) {
+      followerCounts.set(accountId, count);
     },
 
     /**
