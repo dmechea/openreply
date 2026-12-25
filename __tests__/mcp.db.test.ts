@@ -38,6 +38,7 @@ import { TRACKED_LINK_ORDER } from "../lib/tracking/link-order";
 const READ_TOOLS = [
   "get_campaign",
   "get_conversation",
+  "get_results",
   "list_campaigns",
   "list_conversations_needing_reply",
   "list_failed_dms",
@@ -807,6 +808,26 @@ describe.skipIf(!hasTestDatabase)("the OpenReply MCP endpoint", () => {
         },
       ]);
       expect((await data<{ posts: unknown[] }>(full, "list_posts", { limit: 1 })).posts).toHaveLength(1);
+    });
+
+    it("gives each post's numbers, null where Instagram gives none, and the follower count", async () => {
+      instagram.setInsights("media_reel", { views: 900, reach: 700, saved: 12, shares: 0 });
+      // No views for this one: the other metrics must still come through.
+      instagram.setInsights("media_photo", { reach: 300, saved: 4, shares: 2 });
+      const before = await data<{ followers: number | null }>(full, "get_results", { limit: 1 });
+      expect(before.followers).toBeNull();
+
+      instagram.setFollowers(main.instagramId, 1234);
+      const result = await data<{ followers: number; posts: unknown[] }>(full, "get_results");
+      expect(result.followers).toBe(1234);
+      expect(result.posts).toEqual([
+        { id: "media_reel", type: "reel", postedAt: "2026-10-14T09:00:00+0000", permalink: "https://www.instagram.com/reel/abc/", views: 900, reach: 700, likes: null, comments: null, saved: 12, shares: 0 },
+        { id: "media_photo", type: "image", postedAt: "2026-10-10T09:00:00+0000", permalink: "https://www.instagram.com/p/def/", views: null, reach: 300, likes: null, comments: null, saved: 4, shares: 2 },
+      ]);
+
+      instagram.setInsights("media_photo", "denied");
+      const partly = await data<{ posts: { reach: number | null }[] }>(full, "get_results");
+      expect(partly.posts.map((post) => post.reach)).toEqual([700, null]);
     });
   });
 
