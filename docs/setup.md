@@ -149,6 +149,8 @@ Go to [developers.facebook.com/apps](https://developers.facebook.com/apps) and c
 
 When it asks you to add a use case, filter to All, then choose Manage messaging and content on Instagram. Do not pick "Create and manage ads with Marketing API", and do not pick "Authenticate with Facebook Login". OpenReply uses Instagram Login. Picking the Facebook Login variant makes the OAuth flow fail later with a mismatched client error.
 
+In the use case's permissions, make sure `instagram_business_content_publish` is added along with the others. OpenReply asks for it when an account connects, and needs it to publish from the Posts page. An account connected before it was added cannot publish until you connect it again from Settings; you do not have to disconnect it.
+
 If you accidentally added the Marketing API use case, remove it. It has its own heavy review requirements and can block publishing.
 
 ### Step 5: Collect the three secrets
@@ -274,7 +276,7 @@ Meta's `/me` returns two IDs. The `id` field is app-scoped. The `user_id` field 
 4. From a different Instagram account, comment `TEST` on that post. It must be a different account, because OpenReply ignores your own comments on purpose.
 5. Watch for the DM. If nothing arrives, check the DM Logs page and `/api/health`.
 
-Hit `/api/health` any time. It reports the database, Redis, queue, and worker heartbeat. If `worker.healthy` is false, the worker is not running or cannot reach Redis, and no DM will send even though webhooks are being received.
+Hit `/api/health` any time. It reports the database, Redis, queue, and worker heartbeat. If `worker.healthy` is false, the worker is not running or cannot reach Redis, and no DM will send even though webhooks are being received, and Publish now on the Posts page is refused. It is also refused while the worker runs a version from before publishing was added: deploy the worker whenever you deploy the web app.
 
 If you want to inspect where a comment stopped, the Postgres tables tell you: `WebhookEvent` for delivery, `DmLog` for send status and errors, `OperationalEvent` for worker crashes and the polling reconciler's sweep logs.
 

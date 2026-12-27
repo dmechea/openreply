@@ -1,11 +1,13 @@
 import { z } from "zod";
 import { Prisma, type QueuedPostStatus } from "@/app/generated/prisma/client";
 import { prisma } from "@/lib/db/client";
+import { needsReconnect } from "./publish-errors";
 
 /**
  * Queued posts: carousels lined up in OpenReply to be published to Instagram.
- * Queuing one never publishes it. Slides are kept as the public addresses
- * Instagram will fetch them from, and nothing here fetches them.
+ * Queuing one never publishes it: a person asks for that (request-publish.ts)
+ * and the worker does it (publish-post.ts). Slides are kept as the public
+ * addresses Instagram will fetch them from, and nothing here fetches them.
  */
 
 // Instagram's own limits, checked here so a post that could never be
@@ -81,15 +83,25 @@ export const queuedPostSchema = z.object({
 
 export type QueuedPostInput = z.infer<typeof queuedPostSchema>;
 
-type StoredSlide = { url: string; altText: string | null };
+export type StoredSlide = { url: string; altText: string | null };
 
 const withAccount = {
   instagramAccount: { select: { id: true, username: true } },
+  // Newest first. More than this is a post someone keeps retrying.
+  attempts: { orderBy: [{ startedAt: "desc" }, { id: "desc" }], take: 10 },
 } satisfies Prisma.QueuedPostInclude;
 
 type StoredPost = Prisma.QueuedPostGetPayload<{ include: typeof withAccount }>;
 
+/** What a person can ask for: publishing it, or finding out whether it went out. */
+function actionFor(post: StoredPost) {
+  if (!post.instagramAccount) return null;
+  if (CHANGEABLE.includes(post.status)) return "publish" as const;
+  return post.status === "UNCONFIRMED" ? ("check" as const) : null;
+}
+
 function view(post: StoredPost) {
+  const [last] = post.attempts;
   return {
     id: post.id,
     reference: post.reference,
@@ -97,7 +109,25 @@ function view(post: StoredPost) {
     caption: post.caption,
     slides: post.slides as StoredSlide[],
     status: post.status,
+    /** Names this state of the post, so publishing can be refused if it changed since. */
+    version: post.updatedAt.toISOString(),
+    action: actionFor(post),
     removable: CHANGEABLE.includes(post.status),
+    permalink: post.permalink,
+    publishedAt: post.publishedAt?.toISOString() ?? null,
+    needsReconnect: last?.outcome !== "PUBLISHED" && needsReconnect(last?.code ?? null),
+    attempts: post.attempts.map((attempt) => ({
+      startedAt: attempt.startedAt.toISOString(),
+      outcome: attempt.outcome,
+      step: attempt.step,
+      slide: attempt.slide,
+      code: attempt.code,
+      subcode: attempt.subcode,
+      title: attempt.title,
+      message: attempt.message,
+      detail: attempt.detail,
+      traceId: attempt.traceId,
+    })),
     createdAt: post.createdAt.toISOString(),
   };
 }
@@ -166,9 +196,14 @@ export async function queuePost(
         message: `The post with reference ${reference} is already ${existing.status.toLowerCase()}, so it was left as it is.`,
       };
     }
-    const [post] = await prisma.queuedPost.updateManyAndReturn({
+    const { count: updated } = await prisma.queuedPost.updateMany({
       where: { id: existing.id, status: { in: CHANGEABLE } },
-      data: { ...content, status: "READY" },
+      // A container Instagram still holds for it has the old slides in it.
+      data: { ...content, status: "READY", carouselContainerId: null },
+    });
+    if (!updated) continue;
+    const post = await prisma.queuedPost.findUnique({
+      where: { id: existing.id },
       include: withAccount,
     });
     if (post) return { ok: true, post: view(post), created: false };

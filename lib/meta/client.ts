@@ -1,6 +1,6 @@
 import { getMetaGraphApiVersion, requireEnv } from "@/lib/env";
 
-function instagramGraphBase() {
+export function instagramGraphBase() {
   return `https://graph.instagram.com/${getMetaGraphApiVersion()}`;
 }
 
@@ -8,7 +8,23 @@ function facebookGraphBase() {
   return `https://graph.facebook.com/${getMetaGraphApiVersion()}`;
 }
 
+/** Instagram's own account of an error, exactly as it gave it. */
+export interface GraphErrorDetails {
+  status: number;
+  code: number;
+  subcode?: number;
+  message?: string;
+  /** Words Instagram wrote for people, which it does not always give. */
+  title?: string;
+  userMessage?: string;
+  transient: boolean;
+  traceId?: string;
+}
+
 export class MetaApiError extends Error {
+  /** Absent when the response carried no error Instagram had described. */
+  details?: GraphErrorDetails;
+
   constructor(
     public code: number,
     public subcode: number | undefined,
@@ -47,6 +63,9 @@ interface GraphApiError {
     type: string;
     code: number;
     error_subcode?: number;
+    is_transient?: boolean;
+    error_user_title?: string;
+    error_user_msg?: string;
     fbtrace_id?: string;
   };
 }
@@ -102,13 +121,35 @@ export interface InstagramMediaInsights {
   total_interactions?: number;
 }
 
+function errorFor(
+  code: number,
+  subcode: number | undefined,
+  traceId: string | undefined,
+  message: string
+): MetaApiError {
+  switch (code) {
+    case 190:
+      return new TokenExpiredError(message, traceId);
+    case 368:
+    case 4:
+    case 17:
+      return new RateLimitError(message, traceId);
+    case 10:
+    case 100:
+    case 200:
+      return new PermissionError(message, traceId);
+    default:
+      return new MetaApiError(code, subcode, traceId, message);
+  }
+}
+
 interface TokenResponse {
   access_token: string;
   token_type?: string;
   expires_in?: number;
 }
 
-async function handleResponse<T>(response: Response): Promise<T> {
+export async function handleResponse<T>(response: Response): Promise<T> {
   const data = await response.json();
 
   if (!response.ok || (data as GraphApiError).error) {
@@ -125,20 +166,20 @@ async function handleResponse<T>(response: Response): Promise<T> {
     } catch {}
     const message = `${err?.message ?? "Unknown Meta API error"}${path} [code=${code} sub=${subcode ?? "-"} type=${err?.type ?? "-"} trace=${traceId ?? "-"}]`;
 
-    switch (code) {
-      case 190:
-        throw new TokenExpiredError(message, traceId);
-      case 368:
-      case 4:
-      case 17:
-        throw new RateLimitError(message, traceId);
-      case 10:
-      case 100:
-      case 200:
-        throw new PermissionError(message, traceId);
-      default:
-        throw new MetaApiError(code, subcode, traceId, message);
+    const error = errorFor(code, subcode, traceId, message);
+    if (err) {
+      error.details = {
+        status: response.status,
+        code,
+        subcode,
+        message: err.message,
+        title: err.error_user_title,
+        userMessage: err.error_user_msg,
+        transient: err.is_transient ?? false,
+        traceId,
+      };
     }
+    throw error;
   }
 
   return data as T;

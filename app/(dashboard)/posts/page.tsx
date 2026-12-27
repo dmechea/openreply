@@ -3,14 +3,19 @@
 /**
  * Posts Page
  *
- * Carousels lined up to be published: slides, caption, account and status.
+ * Carousels lined up to be published: slides, caption, account and status, a
+ * button to publish each one, and Instagram's own words when that fails.
  */
 
 import { useCallback, useEffect, useState } from "react";
 import AccountSelect, { type AccountOption } from "@/components/account-select";
+import PublishAttempts from "@/components/publish-attempts";
 import StatusBadge from "@/components/status-badge";
 import { useI18n } from "@/lib/i18n/provider";
 import type { QueuedPostView } from "@/lib/posts/queued-posts";
+
+/** How often to look again while a post is on its way out. */
+const REFRESH_MS = 4000;
 
 function Slide({ url, altText, number }: { url: string; altText: string | null; number: number }) {
   const { t } = useI18n();
@@ -45,7 +50,7 @@ export default function PostsPage() {
   const [canManage, setCanManage] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [removing, setRemoving] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
   const [accounts, setAccounts] = useState<AccountOption[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState("all");
 
@@ -88,21 +93,53 @@ export default function PostsPage() {
     };
   }, [fetchPosts]);
 
-  async function remove(id: string) {
-    if (!confirm(t("Remove this post from OpenReply?"))) return;
-    setRemoving(id);
+  const publishing = posts.some((post) => post.status === "PUBLISHING");
+  useEffect(() => {
+    if (!publishing) return;
+    const controller = new AbortController();
+    const timer = window.setInterval(() => void fetchPosts(controller.signal), REFRESH_MS);
+    return () => {
+      window.clearInterval(timer);
+      controller.abort();
+    };
+  }, [publishing, fetchPosts]);
+
+  /** Makes one change to a post, then shows the list as it now is. */
+  async function change(id: string, request: () => Promise<Response>, fallback: string) {
+    setBusy(id);
     let problem: string | null = null;
     try {
-      const res = await fetch(`/api/queued-posts?id=${encodeURIComponent(id)}`, { method: "DELETE" });
-      const payload = await res.json();
-      if (!payload.success) problem = payload.error ?? t("Could not remove the post");
+      const payload = await (await request()).json();
+      if (!payload.success) problem = payload.error ?? fallback;
     } catch {
-      problem = t("Could not remove the post");
+      problem = fallback;
     }
     // Either way the list may have changed since it was loaded.
     await fetchPosts();
     if (problem) setError(problem);
-    setRemoving(null);
+    setBusy(null);
+  }
+
+  function publish({ id, version }: QueuedPostView) {
+    return change(
+      id,
+      () =>
+        fetch("/api/queued-posts/publish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, version }),
+        }),
+      t("Could not publish the post")
+    );
+  }
+
+  async function remove(id: string) {
+    if (!confirm(t("Remove this post from OpenReply?"))) return;
+    await change(
+      id,
+      () => fetch(`/api/queued-posts?id=${encodeURIComponent(id)}`, { method: "DELETE" }),
+      t("Could not remove the post")
+    );
   }
 
   return (
@@ -152,13 +189,32 @@ export default function PostsPage() {
                     }),
                   })}
                 </span>
+                {post.permalink && (
+                  <a
+                    href={post.permalink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="ml-auto text-sm font-medium text-accent hover:underline"
+                  >
+                    {t("View on Instagram")}
+                  </a>
+                )}
                 {canManage && post.removable && (
                   <button
                     onClick={() => void remove(post.id)}
-                    disabled={removing !== null}
+                    disabled={busy !== null}
                     className="ml-auto rounded border border-border px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:border-border-hover hover:text-foreground disabled:opacity-50"
                   >
                     {t("Remove")}
+                  </button>
+                )}
+                {canManage && post.action && (
+                  <button
+                    onClick={() => void publish(post)}
+                    disabled={busy !== null}
+                    className={`${post.removable ? "" : "ml-auto "}rounded bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50`}
+                  >
+                    {post.action === "check" ? t("Check again") : t("Publish now")}
                   </button>
                 )}
               </div>
@@ -168,6 +224,7 @@ export default function PostsPage() {
                 ))}
               </div>
               <p className="mt-3 whitespace-pre-wrap break-words text-sm text-muted">{post.caption}</p>
+              <PublishAttempts post={post} />
             </li>
           ))}
         </ul>

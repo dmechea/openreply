@@ -10,6 +10,8 @@ export interface WorkerHeartbeat {
   pid: number;
   hostname?: string;
   startedAt?: string;
+  /** Absent from workers older than publishing, which would never do it. */
+  publishes?: boolean;
   checkedAt: string;
 }
 
@@ -70,6 +72,12 @@ export async function getWorkerHealth(): Promise<WorkerHealth> {
     heartbeat,
     ageMs,
   };
+}
+
+/** Whether a running worker would take a post that is queued to be published. */
+export async function canWorkerPublish(): Promise<boolean> {
+  const { healthy, heartbeat } = await getWorkerHealth();
+  return healthy && heartbeat?.publishes === true;
 }
 
 export async function recordWorkerAlert(alert: Omit<WorkerAlert, "createdAt">) {

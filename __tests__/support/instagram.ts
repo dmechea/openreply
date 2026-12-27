@@ -39,6 +39,36 @@ type SendOutcome =
   | { kind: "lose" }
   | { kind: "garble" };
 
+/** What a post is built from: one container per slide, and one for the carousel. */
+type ContainerKind = "slide" | "carousel";
+
+type Container = {
+  id: string;
+  account: Person;
+  kind: ContainerKind;
+  params: Record<string, unknown>;
+  status: string;
+  detail?: string;
+  /** Statuses it reports, one per read, before settling on `status`. */
+  pending: string[];
+};
+
+export type GraphRefusal = {
+  status?: number;
+  code: number;
+  subcode?: number;
+  message?: string;
+  title?: string;
+  userMessage?: string;
+  transient?: boolean;
+};
+
+type PublishOutcome =
+  | { kind: "refuse"; error: GraphRefusal }
+  // The answer never arrives. The post may have gone out all the same, and
+  // Instagram may only say so after a few reads of the container.
+  | { kind: "lose"; wentOut: boolean; readsUntilKnown: number };
+
 /** Instagram's own timestamp format, e.g. 2026-10-17T10:00:00+0000. */
 function graphTime(date: Date) {
   return date.toISOString().replace(/\.\d{3}Z$/, "+0000");
@@ -55,6 +85,24 @@ function graphError(status: number, code: number, message: string) {
   return json({ error: { message, type: "OAuthException", code, fbtrace_id: "fake" } }, status);
 }
 
+function refusal({ status = 400, code, subcode, message = "Refused", title, userMessage, transient }: GraphRefusal) {
+  return json(
+    {
+      error: {
+        message,
+        type: "OAuthException",
+        code,
+        error_subcode: subcode,
+        is_transient: transient,
+        error_user_title: title,
+        error_user_msg: userMessage,
+        fbtrace_id: "trace_fake",
+      },
+    },
+    status
+  );
+}
+
 export function createFakeInstagram() {
   const accounts = new Map<string, Person>();
   /** Accounts connected through Zernio, by Zernio's id for them. */
@@ -67,6 +115,13 @@ export function createFakeInstagram() {
   const insights = new Map<string, Record<string, number> | "denied">();
   const followerCounts = new Map<string, number>();
   const mediaReadHooks: (() => unknown)[] = [];
+  const containers = new Map<string, Container>();
+  const containerRefusals: { kind: ContainerKind; nth: number; error: GraphRefusal | "lose" }[] = [];
+  const containerPlans: { kind: ContainerKind; nth: number; pending: string[]; status: string; detail?: string }[] = [];
+  const publishOutcomes: PublishOutcome[] = [];
+  const publishHooks: (() => unknown)[] = [];
+  const published: { accountId: string; mediaId: string; caption: unknown; slides: unknown[]; containerId: string }[] = [];
+  let unreadableContainers = 0;
   let counter = 0;
 
   function nextId(prefix: string) {
@@ -232,6 +287,95 @@ export function createFakeInstagram() {
     throw new Error(`The fake Zernio does not know ${request.method} ${request.url}`);
   }
 
+  /** Takes the first plan for this kind of container, counting down to the nth one made. */
+  function takePlan<T extends { kind: ContainerKind; nth: number }>(plans: T[], kind: ContainerKind) {
+    for (const plan of plans) {
+      if (plan.kind !== kind) continue;
+      plan.nth -= 1;
+      if (plan.nth > 0) continue;
+      plans.splice(plans.indexOf(plan), 1);
+      return plan;
+    }
+  }
+
+  function createContainer(account: Person, params: Record<string, unknown>) {
+    const kind: ContainerKind = params.media_type === "CAROUSEL" ? "carousel" : "slide";
+    const refused = takePlan(containerRefusals, kind);
+    if (refused?.error === "lose") throw new TypeError("fetch failed");
+    if (refused) return refusal(refused.error as GraphRefusal);
+
+    if (kind === "carousel") {
+      const children = String(params.children).split(",").map((id) => containers.get(id));
+      if (children.length < 2 || children.some((c) => c?.account.id !== account.id || c.status !== "FINISHED")) {
+        return refusal({ code: 9007, subcode: 2207027, message: "Media ID is not available" });
+      }
+    } else if (typeof params.image_url !== "string" || params.is_carousel_item !== true) {
+      return refusal({ code: 100, message: "Invalid parameter" });
+    }
+    const plan = takePlan(containerPlans, kind);
+    const container: Container = {
+      id: nextId("container"),
+      account,
+      kind,
+      params,
+      status: plan?.status ?? "FINISHED",
+      detail: plan?.detail,
+      pending: plan?.pending ?? [],
+    };
+    containers.set(container.id, container);
+    return json({ id: container.id });
+  }
+
+  function readContainer(container: Container) {
+    if (unreadableContainers > 0) {
+      unreadableContainers -= 1;
+      return new Response("<html>bad gateway</html>", { status: 502 });
+    }
+    const status = container.pending.shift() ?? container.status;
+    return json({ id: container.id, status_code: status, status: container.detail ?? status });
+  }
+
+  /** Publishes as often as it is asked to, so asking twice shows up as two posts. */
+  function goLive(container: Container) {
+    const mediaId = nextId("media");
+    const slides = String(container.params.children)
+      .split(",")
+      .map((id) => containers.get(id)?.params.image_url);
+    published.push({
+      accountId: container.account.id,
+      mediaId,
+      caption: container.params.caption,
+      slides,
+      containerId: container.id,
+    });
+    container.status = "PUBLISHED";
+    media.set(container.account.id, [
+      {
+        id: mediaId,
+        caption: String(container.params.caption),
+        media_type: "CAROUSEL_ALBUM",
+        timestamp: graphTime(new Date()),
+        permalink: `https://www.instagram.com/p/${mediaId}/`,
+      },
+      ...(media.get(container.account.id) ?? []),
+    ]);
+    return mediaId;
+  }
+
+  async function publishContainer(account: Person, body: Record<string, unknown>) {
+    await publishHooks.shift()?.();
+    const container = containers.get(String(body.creation_id));
+    if (container?.account.id !== account.id) return refusal({ code: 100, message: "Invalid parameter" });
+    const outcome = publishOutcomes.shift();
+    if (outcome?.kind === "refuse") return refusal(outcome.error);
+    if (outcome?.kind === "lose") {
+      if (outcome.wentOut) goLive(container);
+      container.pending = Array(outcome.readsUntilKnown).fill("FINISHED");
+      throw new TypeError("fetch failed");
+    }
+    return json({ id: goLive(container) });
+  }
+
   async function fetchImpl(input: RequestInfo | URL, init?: RequestInit) {
     const request = new Request(input, init);
     const url = new URL(request.url);
@@ -251,6 +395,17 @@ export function createFakeInstagram() {
       const limit = Number(url.searchParams.get("limit") ?? 25);
       return json({ data: (media.get(account.id) ?? []).slice(0, limit) });
     }
+    if (request.method === "POST" && (edge === "media" || edge === "media_publish")) {
+      if (objectId !== account.id) return graphError(400, 100, "Invalid account");
+      const body = (await request.json()) as Record<string, unknown>;
+      return edge === "media" ? createContainer(account, body) : publishContainer(account, body);
+    }
+    const container = containers.get(objectId);
+    if (request.method === "GET" && !edge && container?.account.id === account.id) {
+      return readContainer(container);
+    }
+    const post = !edge && media.get(account.id)?.find((m) => m.id === objectId);
+    if (request.method === "GET" && post) return json({ id: post.id, permalink: post.permalink });
     if (request.method === "GET" && objectId === "me" && !edge) {
       const followers = followerCounts.get(account.id);
       if (followers === undefined) return graphError(400, 100, "Unsupported get request");
@@ -368,6 +523,48 @@ export function createFakeInstagram() {
     /** Make the next send come back as something other than Instagram's answer. */
     garbleNextSend() {
       sendOutcomes.push({ kind: "garble" });
+    },
+
+    /** Every carousel that went live, in order. */
+    published,
+
+    /** Refuse the nth slide or carousel container from now on, or lose the answer. */
+    refuseContainer(kind: ContainerKind, error: GraphRefusal | "lose", nth = 1) {
+      containerRefusals.push({ kind, nth, error });
+    },
+    /** Have the nth slide or carousel container report these statuses, the last one for good. */
+    settleContainer(kind: ContainerKind, statuses: string[], { nth = 1, detail }: { nth?: number; detail?: string } = {}) {
+      containerPlans.push({ kind, nth, pending: statuses.slice(0, -1), status: statuses[statuses.length - 1], detail });
+    },
+    /** Make the next reads of any container's status fail. */
+    failContainerReads(count: number) {
+      unreadableContainers = count;
+    },
+    /** What the status of every container made so far becomes, e.g. EXPIRED after a day. */
+    setContainers(status: string) {
+      for (const container of containers.values()) {
+        container.status = status;
+        container.pending = [];
+      }
+    },
+    refuseNextPublish(error: GraphRefusal) {
+      publishOutcomes.push({ kind: "refuse", error });
+    },
+    loseNextPublish({ wentOut, readsUntilKnown = 0 }: { wentOut: boolean; readsUntilKnown?: number }) {
+      publishOutcomes.push({ kind: "lose", wentOut, readsUntilKnown });
+    },
+    /** Run something as Instagram receives the next request to publish. */
+    beforeNextPublish(hook: () => unknown) {
+      publishHooks.push(hook);
+    },
+    /** Forget plans, posts and requests, keeping the accounts. */
+    resetPublishing() {
+      containers.clear();
+      media.clear();
+      for (const list of [containerRefusals, containerPlans, publishOutcomes, publishHooks, published, requests]) {
+        list.length = 0;
+      }
+      unreadableContainers = 0;
     },
 
     countRequests(method: string, pathEnd: string) {
