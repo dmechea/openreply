@@ -3,7 +3,7 @@
 import type { StaticMessageKey } from "@/lib/i18n";
 import { useI18n } from "@/lib/i18n/provider";
 /**
- * Status label for DM status. Plain text; color carries the state.
+ * Status label for a DM or a queued post. Plain text; color carries the state.
  */
 
 const statusConfig: Record<string, { text: string; label: StaticMessageKey }> = {
@@ -14,6 +14,10 @@ const statusConfig: Record<string, { text: string; label: StaticMessageKey }> = 
   SKIPPED_RATE_LIMIT: { text: "text-warning", label: "Rate limited" },
   SKIPPED_PLAN_LIMIT: { text: "text-warning", label: "Skipped" },
   SKIPPED_NO_MATCH: { text: "text-muted", label: "No match" },
+  READY: { text: "text-foreground", label: "Ready" },
+  PUBLISHING: { text: "text-warning", label: "Publishing" },
+  PUBLISHED: { text: "text-success", label: "Published" },
+  UNCONFIRMED: { text: "text-warning", label: "Unconfirmed" },
 };
 
 interface StatusBadgeProps {

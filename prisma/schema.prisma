@@ -89,6 +89,7 @@ model Workspace {
   operationalEvents OperationalEvent[]
   oauthAuthorizationCodes OAuthAuthorizationCode[]
   oauthConnections        OAuthConnection[]
+  queuedPosts       QueuedPost[]
 
   @@index([ownerId])
 }
@@ -148,6 +149,7 @@ model InstagramAccount {
   dmLogs      DmLog[]
   linkClicks  LinkClick[]
   followerSnapshots FollowerSnapshot[]
+  queuedPosts QueuedPost[]
 
   @@index([workspaceId])
 }
@@ -511,4 +513,41 @@ model OAuthToken {
 enum OAuthTokenKind {
   ACCESS
   REFRESH
+}
+
+/// A carousel lined up to be published to Instagram. OpenReply keeps its
+/// slides' public addresses, not the files: Instagram fetches them itself.
+model QueuedPost {
+  id                 String           @id @default(cuid())
+  workspaceId        String
+  /// Null once the account is disconnected. The post stays, so one that was
+  /// published is still known to be after reconnecting.
+  instagramAccountId String?
+  /// The account's username when the post was last queued.
+  accountUsername    String
+  /// The caller's own name for the post. Queuing the same one again updates
+  /// the post instead of adding another.
+  reference          String?
+  caption            String
+  /// In order: { url, altText }[] (lib/posts/queued-posts.ts).
+  slides             Json
+  status             QueuedPostStatus @default(READY)
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+
+  workspace        Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  instagramAccount InstagramAccount? @relation(fields: [instagramAccountId], references: [id], onDelete: SetNull)
+
+  @@unique([workspaceId, reference])
+  @@index([workspaceId, createdAt])
+  @@index([instagramAccountId])
+}
+
+enum QueuedPostStatus {
+  READY
+  PUBLISHING
+  PUBLISHED
+  FAILED
+  /// Instagram never said whether it went out. Never retried unchecked.
+  UNCONFIRMED
 }

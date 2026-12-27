@@ -16,7 +16,7 @@ import { signInAs } from "./session";
 export const BASE_URL = "https://openreply.test";
 export const MCP_URL = `${BASE_URL}/api/mcp`;
 export const CLAUDE_REDIRECT = "https://claude.ai/api/mcp/auth_callback";
-export const ALL_SCOPES = ["read", "campaigns:write", "messages:send"];
+export const ALL_SCOPES = ["read", "campaigns:write", "messages:send", "posts:write"];
 
 // Every OAuth and MCP URL derives from the deployment's public URL.
 process.env.NEXTAUTH_URL = BASE_URL;

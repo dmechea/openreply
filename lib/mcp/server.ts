@@ -33,6 +33,18 @@ import {
 import { MetaApiError, TokenExpiredError } from "@/lib/meta/client";
 import { findAccountPost, listRecentPosts } from "@/lib/instagram/recent-posts";
 import { readPostResults } from "@/lib/reports/post-results";
+import {
+  listQueuedPosts,
+  MAX_CAPTION,
+  MAX_HASHTAGS,
+  MAX_MENTIONS,
+  MAX_SLIDES,
+  MIN_SLIDES,
+  PUBLISHED_LIMIT,
+  queuedPostSchema,
+  queuePost,
+  unqueuePost,
+} from "@/lib/posts/queued-posts";
 import { ZernioApiError } from "@/lib/zernio/client";
 import type { McpCaller } from "@/lib/oauth/connections";
 import { listWorkspaceInstagramAccounts, resolveInstagramAccount } from "@/lib/mcp/accounts";
@@ -103,10 +115,9 @@ const SEND: ToolAnnotations = {
   openWorldHint: true,
 };
 
-const instagramAccount = z
-  .string()
-  .min(1)
-  .max(100)
+const accountIdentifier = z.string().min(1).max(100);
+
+const instagramAccount = accountIdentifier
   .optional()
   .describe(
     "Which connected Instagram account to use, by username (with or without @) or id. Leave out for the main account."
@@ -207,6 +218,9 @@ async function serverInstructions({ workspaceId, scopes }: McpCaller) {
       : []),
     ...(scopes.includes("campaigns:write")
       ? ["New campaigns start switched off: read the settings back and switch one on only when the person says so."]
+      : []),
+    ...(scopes.includes("posts:write")
+      ? ["queue_post lines up a carousel on OpenReply's Posts page and never publishes it; queue only posts the person has approved."]
       : []),
   ].join(" ");
 }
@@ -560,6 +574,90 @@ export async function createMcpServer(
                 `Unconfirmed: Instagram did not confirm the message, so it may or may not have arrived. Check the conversation before sending again. ${result.reason}`,
                 data
               );
+          }
+        })
+    );
+  }
+
+  if (scopes.includes("posts:write")) {
+    server.registerTool(
+      "list_queued_posts",
+      {
+        description:
+          "Carousels lined up in OpenReply to be published, newest first: every one not yet published and the most recent published ones, with their account, slides, caption, reference and status: READY, PUBLISHING, PUBLISHED, FAILED or UNCONFIRMED (Instagram never said whether it went out). For what is already on Instagram use list_posts.",
+        inputSchema: z
+          .object({
+            instagramAccount: instagramAccount.describe(
+              "Only this account's posts, by username (with or without @) or id. Leave out for every account."
+            ),
+            publishedLimit: z
+              .number()
+              .int()
+              .min(1)
+              .max(PUBLISHED_LIMIT)
+              .optional()
+              .describe(`How many published posts to include, default ${PUBLISHED_LIMIT}`),
+          })
+          .strict(),
+        annotations: READ,
+      },
+      async (input) =>
+        run(async () => ({
+          posts: await listQueuedPosts(workspaceId, {
+            instagramAccountId: input.instagramAccount
+              ? (await account(input.instagramAccount)).id
+              : undefined,
+            publishedLimit: input.publishedLimit,
+          }),
+        }))
+    );
+
+    server.registerTool(
+      "queue_post",
+      {
+        description:
+          `Line up a carousel of ${MIN_SLIDES} to ${MAX_SLIDES} images on OpenReply's Posts page. It is not published. Queue only what the person has approved, for the account they approved it for. Give your own id for the post as reference: queuing the same reference again updates that post instead of adding another, and is refused once the post has started publishing.`,
+        inputSchema: z
+          .object({
+            // Never left to the main account: a post on the wrong one is public.
+            instagramAccount: accountIdentifier
+              .describe("The connected Instagram account to post to, by username (with or without @) or id"),
+            caption: queuedPostSchema.shape.caption.describe(
+              `The caption exactly as approved, up to ${MAX_CAPTION} characters, ${MAX_HASHTAGS} hashtags and ${MAX_MENTIONS} mentions`
+            ),
+            slides: queuedPostSchema.shape.slides.describe(
+              "The images in order. Instagram crops them all to the first one's shape, between 4:5 and 1.91:1"
+            ),
+            reference: queuedPostSchema.shape.reference.describe("Your own id for this post"),
+          })
+          .strict(),
+        annotations: WRITE,
+      },
+      async ({ instagramAccount: named, ...content }) =>
+        run(async () => {
+          const queued = await queuePost(workspaceId, await account(named), content);
+          if (!queued.ok) throw new ToolRefusal(queued.message);
+          return { post: queued.post, created: queued.created };
+        })
+    );
+
+    server.registerTool(
+      "unqueue_post",
+      {
+        description:
+          "Take a post out of OpenReply's queue so it cannot be published. Refused once it has started publishing. Nothing on Instagram is deleted.",
+        inputSchema: z.object({ postId: z.string().min(1).describe("The id from list_queued_posts") }).strict(),
+        annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
+      },
+      async ({ postId }) =>
+        run(async () => {
+          switch (await unqueuePost(workspaceId, postId)) {
+            case "removed":
+              return { removed: true, postId };
+            case "not_found":
+              throw new ToolRefusal("No queued post with that id in this workspace.");
+            case "started":
+              throw new ToolRefusal("That post has already started publishing, so it was not removed.");
           }
         })
     );
