@@ -47,6 +47,7 @@ const READ_TOOLS = [
 ];
 const CAMPAIGN_TOOLS = ["create_campaign", "update_campaign"];
 const SEND_TOOLS = ["send_reply"];
+const POST_TOOLS = ["list_queued_posts", "queue_post", "unqueue_post"];
 
 const PLACEHOLDER =
   "[No text: a story reply, reaction, photo, voice message or other attachment]";
@@ -260,7 +261,8 @@ describe.skipIf(!hasTestDatabase)("the OpenReply MCP endpoint", () => {
       [["read"], READ_TOOLS],
       [["read", "campaigns:write"], [...READ_TOOLS, ...CAMPAIGN_TOOLS]],
       [["read", "messages:send"], [...READ_TOOLS, ...SEND_TOOLS]],
-      [ALL_SCOPES, [...READ_TOOLS, ...CAMPAIGN_TOOLS, ...SEND_TOOLS]],
+      [["read", "posts:write"], [...READ_TOOLS, ...POST_TOOLS]],
+      [ALL_SCOPES, [...READ_TOOLS, ...CAMPAIGN_TOOLS, ...SEND_TOOLS, ...POST_TOOLS]],
     ])("a connection granted %j sees exactly its tools", async (grants, expected) => {
       const client = await clientFor(owner.id, grants);
       expect(await toolNames(client)).toEqual([...expected].sort());
@@ -1782,9 +1784,9 @@ describe.skipIf(!hasTestDatabase)("the OpenReply MCP endpoint", () => {
   });
 
   describe("instructions", () => {
-    const ALL_TOOLS = [...READ_TOOLS, ...CAMPAIGN_TOOLS, ...SEND_TOOLS];
+    const ALL_TOOLS = [...READ_TOOLS, ...CAMPAIGN_TOOLS, ...SEND_TOOLS, ...POST_TOOLS];
 
-    it.each([[["read"]], [["read", "campaigns:write"]], [["read", "messages:send"]], [ALL_SCOPES]])(
+    it.each([[["read"]], [["read", "campaigns:write"]], [["read", "messages:send"]], [["read", "posts:write"]], [ALL_SCOPES]])(
       "tell a connection granted %j only about the tools it has",
       async (grants) => {
         const client = await clientFor(owner.id, grants);

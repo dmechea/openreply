@@ -80,6 +80,7 @@ export function ConnectedApps() {
     read: t("Read"),
     "campaigns:write": t("Edit campaigns"),
     "messages:send": t("Send DMs"),
+    "posts:write": t("Line up posts"),
   };
 
   async function copyConnectorUrl() {

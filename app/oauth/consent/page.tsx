@@ -91,6 +91,7 @@ export default async function ConsentPage({
     read: t("{client} will be able to see your campaigns and their results, your posts and reels, and your DM conversations.", { client }),
     "campaigns:write": t("{client} will be able to create and edit campaigns, and switch them on or off.", { client }),
     "messages:send": t("{client} will be able to send DMs from your account. It will ask you before each one.", { client }),
+    "posts:write": t("{client} will be able to line up posts for you to publish, and remove them. It can't publish them.", { client }),
   };
 
   return (

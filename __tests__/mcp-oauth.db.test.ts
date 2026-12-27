@@ -488,7 +488,7 @@ describe.skipIf(!hasTestDatabase)("connecting the Claude app over OAuth", () => 
       const noSend = await connect({ userId: ownerId, grants: ["read", "campaigns:write"] });
       expect(noSend.scope).toBe("read campaigns:write");
       const all = await connect({ userId: ownerId });
-      expect(all.scope).toBe("read campaigns:write messages:send");
+      expect(all.scope).toBe("read campaigns:write messages:send posts:write");
     });
 
     it("offers only what the client asked for", async () => {
@@ -502,8 +502,8 @@ describe.skipIf(!hasTestDatabase)("connecting the Claude app over OAuth", () => 
     });
 
     it.each([
-      ["no scope", null, "read campaigns:write messages:send"],
-      ["an empty scope", "", "read campaigns:write messages:send"],
+      ["no scope", null, "read campaigns:write messages:send posts:write"],
+      ["an empty scope", "", "read campaigns:write messages:send posts:write"],
       ["a known and an unknown scope", "messages:send foo", "read messages:send"],
     ])("offers what the client asked for, always with read, given %s", async (_case, scope, granted) => {
       signInAs(ownerId);
@@ -716,7 +716,7 @@ describe.skipIf(!hasTestDatabase)("connecting the Claude app over OAuth", () => 
       expect(body).toMatchObject({
         token_type: "Bearer",
         expires_in: 3600,
-        scope: "read campaigns:write messages:send",
+        scope: "read campaigns:write messages:send posts:write",
       });
       expect(body.access_token).toMatch(/^ora_/);
       expect(body.refresh_token).toMatch(/^orr_/);

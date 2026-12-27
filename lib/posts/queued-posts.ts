@@ -1,0 +1,189 @@
+import { z } from "zod";
+import { Prisma, type QueuedPostStatus } from "@/app/generated/prisma/client";
+import { prisma } from "@/lib/db/client";
+
+/**
+ * Queued posts: carousels lined up in OpenReply to be published to Instagram.
+ * Queuing one never publishes it. Slides are kept as the public addresses
+ * Instagram will fetch them from, and nothing here fetches them.
+ */
+
+// Instagram's own limits, checked here so a post that could never be
+// published is refused while whoever made it can still fix it.
+const MIN_SLIDES = 2;
+const MAX_SLIDES = 20;
+const MAX_CAPTION = 2200;
+const MAX_HASHTAGS = 30;
+const MAX_MENTIONS = 20;
+const MAX_ALT_TEXT = 1000;
+
+const LIST_LIMIT = 50;
+
+/** A post in one of these has not started going out, so it can still change. */
+const CHANGEABLE: QueuedPostStatus[] = ["READY", "FAILED"];
+
+function isPublicHttpsAddress(value: string) {
+  // Instagram asks for addresses of plain ASCII characters only.
+  if (!/^[\x21-\x7e]+$/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+function count(text: string, pattern: RegExp) {
+  return text.match(pattern)?.length ?? 0;
+}
+
+const slideSchema = z
+  .object({
+    url: z
+      .string()
+      .max(2000)
+      .refine(isPublicHttpsAddress, "Each slide needs a public https address in plain ASCII characters")
+      .describe("Public https address of a JPEG image. Instagram fetches it from there, so it has to keep working"),
+    altText: z.string().max(MAX_ALT_TEXT).optional().describe("Optional description for screen readers"),
+  })
+  .strict();
+
+export const queuedPostSchema = z.object({
+  caption: z
+    .string()
+    .min(1)
+    .max(MAX_CAPTION)
+    .refine(
+      (text) => count(text, /#[\p{L}\p{N}_]+/gu) <= MAX_HASHTAGS,
+      `Instagram allows ${MAX_HASHTAGS} hashtags in a caption`
+    )
+    .refine(
+      // The @ of an email address is not a mention.
+      (text) => count(text, /(?<![\w.])@[\w.]+/g) <= MAX_MENTIONS,
+      `Instagram allows ${MAX_MENTIONS} mentions in a caption`
+    ),
+  slides: z.array(slideSchema).min(MIN_SLIDES).max(MAX_SLIDES),
+  reference: z.string().trim().min(1).max(100).optional(),
+});
+
+export type QueuedPostInput = z.infer<typeof queuedPostSchema>;
+
+type StoredSlide = { url: string; altText: string | null };
+
+const withAccount = {
+  instagramAccount: { select: { id: true, username: true } },
+} satisfies Prisma.QueuedPostInclude;
+
+type StoredPost = Prisma.QueuedPostGetPayload<{ include: typeof withAccount }>;
+
+function view(post: StoredPost) {
+  return {
+    id: post.id,
+    reference: post.reference,
+    account: post.instagramAccount,
+    caption: post.caption,
+    slides: post.slides as StoredSlide[],
+    status: post.status,
+    createdAt: post.createdAt.toISOString(),
+  };
+}
+
+export type QueuedPostView = ReturnType<typeof view>;
+
+export type QueueResult =
+  | { ok: true; post: QueuedPostView; created: boolean }
+  | { ok: false; message: string };
+
+function isDuplicate(error: unknown) {
+  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
+}
+
+/**
+ * Queue a carousel for one of the workspace's accounts. With a reference that
+ * is already queued it updates that post instead, unless the post has started
+ * going out: then nothing changes, so the same post cannot be published twice.
+ */
+export async function queuePost(
+  workspaceId: string,
+  account: { id: string; username: string; provider: "META" | "ZERNIO" },
+  { caption, slides, reference }: QueuedPostInput
+): Promise<QueueResult> {
+  if (account.provider !== "META") {
+    return {
+      ok: false,
+      message: `@${account.username} is connected through Zernio. OpenReply can only publish to accounts connected directly to Instagram.`,
+    };
+  }
+
+  const content = {
+    instagramAccountId: account.id,
+    caption,
+    slides: slides.map(({ url, altText }): StoredSlide => ({ url, altText: altText?.trim() || null })),
+  };
+
+  // Someone else can add, publish or remove the referenced post between the
+  // steps below. Each write only takes effect on the state it expects, and a
+  // lost race looks again.
+  for (let tries = 0; tries < 3; tries += 1) {
+    const existing = reference
+      ? await prisma.queuedPost.findUnique({
+          where: { workspaceId_reference: { workspaceId, reference } },
+          select: { id: true, status: true },
+        })
+      : null;
+
+    if (!existing) {
+      try {
+        const post = await prisma.queuedPost.create({
+          data: { ...content, workspaceId, reference },
+          include: withAccount,
+        });
+        return { ok: true, post: view(post), created: true };
+      } catch (error) {
+        if (isDuplicate(error)) continue;
+        throw error;
+      }
+    }
+
+    if (!CHANGEABLE.includes(existing.status)) {
+      return {
+        ok: false,
+        message: `The post with reference ${reference} is already ${existing.status.toLowerCase()}, so it was left as it is.`,
+      };
+    }
+    const [post] = await prisma.queuedPost.updateManyAndReturn({
+      where: { id: existing.id, status: { in: CHANGEABLE } },
+      data: { ...content, status: "READY" },
+      include: withAccount,
+    });
+    if (post) return { ok: true, post: view(post), created: false };
+  }
+  return { ok: false, message: "The post was being changed at the same time. Try again." };
+}
+
+/** The workspace's queued posts, newest first. */
+export async function listQueuedPosts(
+  workspaceId: string,
+  { instagramAccountId, limit = LIST_LIMIT }: { instagramAccountId?: string; limit?: number } = {}
+) {
+  const posts = await prisma.queuedPost.findMany({
+    where: { workspaceId, instagramAccountId },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    take: Math.min(limit, LIST_LIMIT),
+    include: withAccount,
+  });
+  return posts.map(view);
+}
+
+/** Take a post out of the queue; refused once it has started going out. */
+export async function unqueuePost(
+  workspaceId: string,
+  postId: string
+): Promise<"removed" | "not_found" | "started"> {
+  const { count: removed } = await prisma.queuedPost.deleteMany({
+    where: { id: postId, workspaceId, status: { in: CHANGEABLE } },
+  });
+  if (removed) return "removed";
+  const left = await prisma.queuedPost.count({ where: { id: postId, workspaceId } });
+  return left ? "started" : "not_found";
+}

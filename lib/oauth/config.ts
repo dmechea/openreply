@@ -7,7 +7,7 @@ import { getBaseUrl } from "@/lib/env";
  */
 
 /** What a connection may do. `read` is always granted. */
-export const SCOPES = ["read", "campaigns:write", "messages:send"] as const;
+export const SCOPES = ["read", "campaigns:write", "messages:send", "posts:write"] as const;
 export type Scope = (typeof SCOPES)[number];
 
 export const ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
