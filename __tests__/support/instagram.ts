@@ -64,7 +64,9 @@ export type GraphRefusal = {
 };
 
 type PublishOutcome =
-  | { kind: "refuse"; error: GraphRefusal }
+  // Instagram can say no to a post it has put on the profile all the same,
+  // while the container goes on reading FINISHED.
+  | { kind: "refuse"; error: GraphRefusal; wentOut: boolean }
   // The answer never arrives. The post may have gone out all the same, and
   // Instagram may only say so after a few reads of the container.
   | { kind: "lose"; wentOut: boolean; readsUntilKnown: number };
@@ -122,6 +124,8 @@ export function createFakeInstagram() {
   const publishHooks: (() => unknown)[] = [];
   const published: { accountId: string; mediaId: string; caption: unknown; slides: unknown[]; containerId: string }[] = [];
   let unreadableContainers = 0;
+  let unreadableProfiles = 0;
+  let lastAsked: Container | undefined;
   let counter = 0;
 
   function nextId(prefix: string) {
@@ -367,7 +371,14 @@ export function createFakeInstagram() {
     const container = containers.get(String(body.creation_id));
     if (container?.account.id !== account.id) return refusal({ code: 100, message: "Invalid parameter" });
     const outcome = publishOutcomes.shift();
-    if (outcome?.kind === "refuse") return refusal(outcome.error);
+    lastAsked = container;
+    if (outcome?.kind === "refuse") {
+      if (outcome.wentOut) {
+        goLive(container);
+        container.status = "FINISHED";
+      }
+      return refusal(outcome.error);
+    }
     if (outcome?.kind === "lose") {
       if (outcome.wentOut) goLive(container);
       container.pending = Array(outcome.readsUntilKnown).fill("FINISHED");
@@ -392,6 +403,10 @@ export function createFakeInstagram() {
     const [, , objectId, edge] = url.pathname.split("/");
     if (request.method === "GET" && objectId === "me" && edge === "media") {
       await mediaReadHooks.shift()?.();
+      if (unreadableProfiles > 0) {
+        unreadableProfiles -= 1;
+        return new Response("<html>bad gateway</html>", { status: 502 });
+      }
       const limit = Number(url.searchParams.get("limit") ?? 25);
       return json({ data: (media.get(account.id) ?? []).slice(0, limit) });
     }
@@ -547,8 +562,19 @@ export function createFakeInstagram() {
         container.pending = [];
       }
     },
-    refuseNextPublish(error: GraphRefusal) {
-      publishOutcomes.push({ kind: "refuse", error });
+    /** Make the next reads of an account's own posts fail. */
+    failProfileReads(count: number) {
+      unreadableProfiles = count;
+    },
+    /** Refuse the next request to publish, truthfully or not. */
+    refuseNextPublish(error: GraphRefusal, { wentOut = false } = {}) {
+      publishOutcomes.push({ kind: "refuse", error, wentOut });
+    },
+    /** Put the last carousel Instagram was asked to publish on the profile after all. */
+    goLiveLate() {
+      if (!lastAsked) throw new Error("Nothing was asked to be published");
+      goLive(lastAsked);
+      lastAsked.status = "FINISHED";
     },
     loseNextPublish({ wentOut, readsUntilKnown = 0 }: { wentOut: boolean; readsUntilKnown?: number }) {
       publishOutcomes.push({ kind: "lose", wentOut, readsUntilKnown });
@@ -565,6 +591,8 @@ export function createFakeInstagram() {
         list.length = 0;
       }
       unreadableContainers = 0;
+      unreadableProfiles = 0;
+      lastAsked = undefined;
     },
 
     countRequests(method: string, pathEnd: string) {

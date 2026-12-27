@@ -85,17 +85,17 @@ export type QueuedPostInput = z.infer<typeof queuedPostSchema>;
 
 export type StoredSlide = { url: string; altText: string | null };
 
-const withAccount = {
+const forView = {
   instagramAccount: { select: { id: true, username: true } },
   // Newest first. More than this is a post someone keeps retrying.
   attempts: { orderBy: [{ startedAt: "desc" }, { id: "desc" }], take: 10 },
 } satisfies Prisma.QueuedPostInclude;
 
-type StoredPost = Prisma.QueuedPostGetPayload<{ include: typeof withAccount }>;
+type StoredPost = Prisma.QueuedPostGetPayload<{ include: typeof forView }>;
 
 /** What a person can ask for: publishing it, or finding out whether it went out. */
-function actionFor(post: StoredPost) {
-  if (!post.instagramAccount) return null;
+export function actionFor(post: { status: QueuedPostStatus; instagramAccountId: string | null }) {
+  if (!post.instagramAccountId) return null;
   if (CHANGEABLE.includes(post.status)) return "publish" as const;
   return post.status === "UNCONFIRMED" ? ("check" as const) : null;
 }
@@ -113,6 +113,8 @@ function view(post: StoredPost) {
     version: post.updatedAt.toISOString(),
     action: actionFor(post),
     removable: CHANGEABLE.includes(post.status),
+    /** Whether a person can say themselves if it is live (resolve-post.ts). */
+    resolvable: post.status === "UNCONFIRMED",
     permalink: post.permalink,
     publishedAt: post.publishedAt?.toISOString() ?? null,
     needsReconnect: last?.outcome !== "PUBLISHED" && needsReconnect(last?.code ?? null),
@@ -181,7 +183,7 @@ export async function queuePost(
       try {
         const post = await prisma.queuedPost.create({
           data: { ...content, workspaceId, reference },
-          include: withAccount,
+          include: forView,
         });
         return { ok: true, post: view(post), created: true };
       } catch (error) {
@@ -198,13 +200,14 @@ export async function queuePost(
     }
     const { count: updated } = await prisma.queuedPost.updateMany({
       where: { id: existing.id, status: { in: CHANGEABLE } },
-      // A container Instagram still holds for it has the old slides in it.
+      // A container Instagram still holds for it has the old slides in it. The
+      // attempts still know of it, so publishing first finds out if it went out.
       data: { ...content, status: "READY", carouselContainerId: null },
     });
     if (!updated) continue;
     const post = await prisma.queuedPost.findUnique({
       where: { id: existing.id },
-      include: withAccount,
+      include: forView,
     });
     if (post) return { ok: true, post: view(post), created: false };
   }
@@ -228,13 +231,13 @@ export async function listQueuedPosts(
     prisma.queuedPost.findMany({
       where: { ...where, status: { not: "PUBLISHED" } },
       orderBy: newestFirst,
-      include: withAccount,
+      include: forView,
     }),
     prisma.queuedPost.findMany({
       where: { ...where, status: "PUBLISHED" },
       orderBy: newestFirst,
       take: publishedLimit,
-      include: withAccount,
+      include: forView,
     }),
   ]);
   // A post published between the two reads can be in both.

@@ -534,9 +534,9 @@ model QueuedPost {
   status             QueuedPostStatus @default(READY)
   /// When someone last asked for it to be published, or checked again. Names
   /// that request, so work left over from an earlier one does nothing.
-  publishStartedAt   DateTime?
-  /// The carousel container Instagram was last asked to publish. Its status
-  /// says whether the post went out when Instagram's answer was lost.
+  publishRequestedAt DateTime?
+  /// The carousel container Instagram was last asked to publish. Null when the
+  /// post has changed since, as it then holds the old slides.
   carouselContainerId String?
   mediaId            String?
   permalink          String?
@@ -567,11 +567,15 @@ enum QueuedPostStatus {
 model PublishAttempt {
   id                 String          @id @default(cuid())
   queuedPostId       String
-  /// The request it belongs to: QueuedPost.publishStartedAt at the time.
+  /// The request it belongs to: QueuedPost.publishRequestedAt at the time.
   requestedAt        DateTime
   startedAt          DateTime        @default(now())
   /// Set just before Instagram is asked to publish, once per attempt.
   publishAskedAt     DateTime?
+  /// What Instagram was asked to publish, for finding out later whether it
+  /// went out, even if the post has changed since.
+  containerId        String?
+  caption            String?
   finishedAt         DateTime?
   outcome            PublishOutcome?
   step               PublishStep?

@@ -32,9 +32,10 @@ vi.mock("@/lib/ops/worker-health", () => ({
 
 import { getAuthorizationUrl } from "../lib/meta/oauth";
 import { queuePost, type QueuedPostView } from "../lib/posts/queued-posts";
-import { publishQueuedPost, resumePublishing } from "../lib/posts/publish-post";
+import { fillMissingLinks, publishQueuedPost, resumePublishing } from "../lib/posts/publish-post";
 import { GET } from "../app/api/queued-posts/route";
 import { POST } from "../app/api/queued-posts/publish/route";
+import { POST as RESOLVE } from "../app/api/queued-posts/resolve/route";
 
 const TOO_SLOW = { code: -2, subcode: 2207003, title: "Timeout", userMessage: "It takes too long to download the media.", transient: true };
 
@@ -71,6 +72,28 @@ describe.skipIf(!hasTestDatabase)("publishing a queued post", () => {
         body: JSON.stringify(body),
       })
     );
+
+  const resolve = (post: { id: string; version: string }, live: boolean) =>
+    RESOLVE(
+      new NextRequest(`${BASE_URL}/api/queued-posts/resolve`, {
+        method: "POST",
+        body: JSON.stringify({ id: post.id, version: post.version, live }),
+      })
+    );
+
+  /** A post Instagram was asked to publish, with nothing readable since. */
+  async function unconfirmed({ wentOut = false, ...overrides }: { wentOut?: boolean; reference?: string } = {}) {
+    instagram.beforeNextPublish(() => {
+      instagram.failContainerReads(1000);
+      instagram.failProfileReads(1000);
+    });
+    instagram.loseNextPublish({ wentOut });
+    const post = await publish(await lineUp(overrides));
+    expect(post.status).toBe("UNCONFIRMED");
+    instagram.failContainerReads(0);
+    instagram.failProfileReads(0);
+    return post;
+  }
 
   async function publish(post: { id: string; version: string }) {
     const response = await click({ id: post.id, version: post.version });
@@ -197,7 +220,7 @@ describe.skipIf(!hasTestDatabase)("publishing a queued post", () => {
       let late: { postId: string; requestedAt: string } | undefined;
       queue.add = async () => {
         const stored = await db.prisma.queuedPost.findUniqueOrThrow({ where: { id: post.id } });
-        late = { postId: post.id, requestedAt: stored.publishStartedAt!.toISOString() };
+        late = { postId: post.id, requestedAt: stored.publishRequestedAt!.toISOString() };
         throw new Error("connection refused");
       };
       expect((await click({ id: post.id, version: post.version })).status).toBe(503);
@@ -357,28 +380,21 @@ describe.skipIf(!hasTestDatabase)("publishing a queued post", () => {
       expect(instagram.published).toHaveLength(1);
     });
 
-    it("does not publish again when a post thought lost turns out to be live", async () => {
-      instagram.loseNextPublish({ wentOut: true, readsUntilKnown: 50 });
-      const failed = await publish(await lineUp());
-      expect(failed.status).toBe("FAILED");
-      instagram.setContainers("PUBLISHED");
-      expect((await publish(failed)).status).toBe("PUBLISHED");
-      expect(instagram.published).toHaveLength(1);
-    });
-
     it("leaves the post unconfirmed when nothing can be read, and checks without publishing", async () => {
-      instagram.beforeNextPublish(() => instagram.failContainerReads(1000));
-      instagram.loseNextPublish({ wentOut: true });
-      const lost = await publish(await lineUp());
-      expect(lost).toMatchObject({ status: "UNCONFIRMED", action: "check", removable: false });
+      const lost = await unconfirmed({ wentOut: true });
+      expect(lost).toMatchObject({ action: "check", removable: false, resolvable: true });
       expect(lost.attempts).toMatchObject([{ outcome: "UNCONFIRMED", step: "PUBLISH" }]);
 
-      expect((await publish(lost)).status).toBe("UNCONFIRMED");
+      instagram.failContainerReads(1000);
+      instagram.failProfileReads(1000);
+      const still = await publish(lost);
+      expect(still.status).toBe("UNCONFIRMED");
       instagram.failContainerReads(0);
-      const found = await publish(await shown(lost.id));
+      instagram.failProfileReads(0);
+      const found = await publish(still);
       expect(found.status).toBe("PUBLISHED");
       expect(found.attempts).toHaveLength(1);
-      expect(instagram.published).toHaveLength(1);
+      expect(instagram.countRequests("POST", "/media_publish")).toBe(1);
     });
 
     it("offers publishing again once a check shows it never went out", async () => {
@@ -394,13 +410,103 @@ describe.skipIf(!hasTestDatabase)("publishing a queued post", () => {
       expect(instagram.published).toHaveLength(1);
     });
 
-    it("believes a clear refusal to publish, and starts over with new containers", async () => {
-      instagram.refuseNextPublish({ code: 9, subcode: 2207042, message: "Limit reached" });
+    it.each([
+      ["a server error", { code: 2, message: "An unexpected error has occurred" }],
+      ["a temporary publishing error", { code: -1, subcode: 2207008 }],
+      ["an unknown container", { code: 24, subcode: 2207006 }],
+      ["a spam block", { code: 4, subcode: 2207051 }],
+      ["not ready yet", { code: 9007, subcode: 2207027 }],
+    ])("finds a post that is live although Instagram answered with %s", async (_name, error) => {
+      instagram.refuseNextPublish(error, { wentOut: true });
+      const after = await publish(await lineUp());
+      expect(after).toMatchObject({
+        status: "PUBLISHED",
+        permalink: `https://www.instagram.com/p/${instagram.published[0].mediaId}/`,
+      });
+      expect(instagram.published).toHaveLength(1);
+    });
+
+    it("never asks a second time by itself, whatever the error", async () => {
+      instagram.refuseNextPublish({ code: -1, subcode: 2207008, message: "Try again later", transient: true });
       const failed = await publish(await lineUp());
-      expect(failed.attempts).toMatchObject([{ outcome: "FAILED", step: "PUBLISH", subcode: 2207042 }]);
-      const made = instagram.countRequests("POST", "/media");
+      expect(failed).toMatchObject({ status: "FAILED", action: "publish" });
+      expect(failed.attempts).toMatchObject([{ step: "PUBLISH", code: -1, subcode: 2207008 }]);
+      expect(instagram.countRequests("POST", "/media_publish")).toBe(1);
       expect((await publish(failed)).status).toBe("PUBLISHED");
+      expect(instagram.published).toHaveLength(1);
+    });
+
+    it("looks for a late post before a click publishes again", async () => {
+      instagram.refuseNextPublish({ code: 2 });
+      const failed = await publish(await lineUp());
+      expect(failed.status).toBe("FAILED");
+      instagram.goLiveLate();
+      const after = await publish(failed);
+      expect(after).toMatchObject({ status: "PUBLISHED" });
+      expect(after.permalink).toBeTruthy();
+      expect(instagram.countRequests("POST", "/media_publish")).toBe(1);
+    });
+
+    it("does not publish again while the profile cannot be read", async () => {
+      instagram.refuseNextPublish({ code: 2 });
+      const failed = await publish(await lineUp());
+      instagram.goLiveLate();
+      instagram.failProfileReads(1000);
+      const blocked = await publish(failed);
+      expect(blocked).toMatchObject({ status: "FAILED", action: "publish" });
+      expect(blocked.attempts[0]).toMatchObject({ step: "CHECK_LAST_ATTEMPT" });
+      expect(instagram.countRequests("POST", "/media_publish")).toBe(1);
+      instagram.failProfileReads(0);
+      expect((await publish(blocked)).status).toBe("PUBLISHED");
+      expect(instagram.published).toHaveLength(1);
+    });
+
+    it("finds the old version live after the post was changed, and holds the new one back", async () => {
+      instagram.loseNextPublish({ wentOut: false });
+      await publish(await lineUp({ reference: "r1" }));
+      const changed = await lineUp({ reference: "r1", caption: "New words", slides: slides(2, "new") });
+      instagram.goLiveLate();
+      const after = await publish(changed);
+      expect(after.status).toBe("PUBLISHED");
+      expect(after.attempts[0].message).toMatch(/earlier version/i);
+      expect(instagram.published).toMatchObject([{ caption: "Spot the mistake #cad" }]);
+    });
+
+    it("does not mistake another queued post with the same caption for this one", async () => {
+      instagram.refuseNextPublish({ code: 2 });
+      const failed = await publish(await lineUp());
+      const twin = await publish(await lineUp());
+      expect(twin.status).toBe("PUBLISHED");
+      const after = await publish(failed);
+      expect(after.status).toBe("PUBLISHED");
+      expect(after.permalink).not.toBe(twin.permalink);
+      expect(instagram.published).toHaveLength(2);
+    });
+
+    it("builds new containers once the same one was refused twice", async () => {
+      for (let i = 0; i < 2; i += 1) instagram.refuseNextPublish({ code: -1, subcode: 2207008 });
+      const twice = await publish(await publish(await lineUp()));
+      expect(twice.status).toBe("FAILED");
+      const made = instagram.countRequests("POST", "/media");
+      expect((await publish(twice)).status).toBe("PUBLISHED");
       expect(instagram.countRequests("POST", "/media")).toBeGreaterThan(made);
+    });
+
+    it("keeps Instagram's own error when checking again", async () => {
+      instagram.beforeNextPublish(() => instagram.failContainerReads(1000));
+      instagram.refuseNextPublish({ code: 2, message: "An unexpected error has occurred" });
+      const lost = await publish(await lineUp());
+      expect(lost.status).toBe("UNCONFIRMED");
+      const checked = await publish(lost);
+      expect(checked.status).toBe("UNCONFIRMED");
+      instagram.failContainerReads(0);
+      const settled = await publish(checked);
+      expect(settled.status).toBe("FAILED");
+      for (const { attempts } of [lost, checked, settled]) {
+        expect(attempts).toMatchObject([
+          { code: 2, message: "An unexpected error has occurred", traceId: "trace_fake" },
+        ]);
+      }
     });
 
     it("picks up after a restart between asking and hearing back", async () => {
@@ -429,7 +535,7 @@ describe.skipIf(!hasTestDatabase)("publishing a queued post", () => {
       await click({ id: post.id, version: post.version });
       const stored = await db.prisma.queuedPost.findUniqueOrThrow({ where: { id: post.id } });
       await db.prisma.publishAttempt.create({
-        data: { queuedPostId: post.id, requestedAt: stored.publishStartedAt! },
+        data: { queuedPostId: post.id, requestedAt: stored.publishRequestedAt! },
       });
       await work();
       const after = await shown(post.id);
@@ -472,5 +578,58 @@ describe.skipIf(!hasTestDatabase)("publishing a queued post", () => {
         { caption: "New", slides: ["https://media.example/new-1.jpg", "https://media.example/new-2.jpg"] },
       ]);
     });
+  });
+
+  describe("settling an unconfirmed post by hand", () => {
+    it("takes the person's word that it is live, and finds its link", async () => {
+      const post = await unconfirmed({ wentOut: true });
+      expect(post).toMatchObject({ resolvable: true });
+      expect((await resolve(post, true)).status).toBe(200);
+      expect(await shown(post.id)).toMatchObject({ status: "PUBLISHED", action: null, resolvable: false });
+      await fillMissingLinks();
+      expect((await shown(post.id)).permalink).toBe(
+        `https://www.instagram.com/p/${instagram.published[0].mediaId}/`
+      );
+    });
+
+    it("offers publishing again when it is not live, still checking first", async () => {
+      const post = await unconfirmed({ wentOut: true });
+      expect((await resolve(post, false)).status).toBe(200);
+      const open = await shown(post.id);
+      expect(open).toMatchObject({ status: "FAILED", action: "publish", removable: true });
+      expect((await publish(open)).status).toBe("PUBLISHED");
+      expect(instagram.published).toHaveLength(1);
+    });
+
+    it("works after the account was disconnected, which leaves no other way out", async () => {
+      const post = await unconfirmed();
+      await db.prisma.queuedPost.update({ where: { id: post.id }, data: { instagramAccountId: null } });
+      const stuck = await shown(post.id);
+      expect(stuck).toMatchObject({ action: null, removable: false, resolvable: true });
+      expect((await resolve(stuck, false)).status).toBe(200);
+      expect(await shown(post.id)).toMatchObject({ status: "FAILED", removable: true });
+    });
+
+    it("is only for unconfirmed posts, as shown, and for owners and admins", async () => {
+      const ready = await lineUp();
+      expect((await resolve(ready, true)).status).toBe(409);
+      const post = await unconfirmed();
+      expect((await resolve({ id: post.id, version: ready.version }, true)).status).toBe(409);
+      signInAs((await addMember(db.prisma, owner.workspaceId, "MEMBER")).id);
+      expect((await resolve(post, true)).status).toBe(403);
+      signInAs((await createOwner(db.prisma, "stranger")).user.id);
+      expect((await resolve(post, true)).status).toBe(404);
+      signOut();
+      expect((await resolve(post, true)).status).toBe(401);
+      signInAs(owner.id);
+      expect((await shown(post.id)).status).toBe("UNCONFIRMED");
+    });
+  });
+
+  it("reads a published post's link later when it could not at first", async () => {
+    const post = await publish(await lineUp());
+    await db.prisma.queuedPost.update({ where: { id: post.id }, data: { permalink: null } });
+    await fillMissingLinks();
+    expect((await shown(post.id)).permalink).toBe(post.permalink);
   });
 });

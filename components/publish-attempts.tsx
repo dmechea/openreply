@@ -46,10 +46,14 @@ export default function PublishAttempts({ post }: { post: QueuedPostView }) {
   const failures = post.attempts.filter((a) => a.outcome === "FAILED" || a.outcome === "UNCONFIRMED");
   const current = post.status === "FAILED" || post.status === "UNCONFIRMED" ? failures[0] : undefined;
   const earlier = failures.filter((attempt) => attempt !== current);
-  if (!failures.length) return null;
+  // Only OpenReply's own remark has no step: a post settled by hand keeps the error it had.
+  const [last] = post.attempts;
+  const note = last?.outcome === "PUBLISHED" && last.step === null ? last.message : null;
+  if (!failures.length && !note) return null;
 
   return (
     <div className="mt-3 space-y-3 rounded border border-border p-3">
+      {note && <p className="text-sm text-warning">{note}</p>}
       {current && <Failure attempt={current} />}
       {current && post.needsReconnect && (
         <p className="text-sm text-foreground">
@@ -60,7 +64,7 @@ export default function PublishAttempts({ post }: { post: QueuedPostView }) {
       )}
       {post.status === "UNCONFIRMED" && (
         <p className="text-sm text-foreground">
-          {t("This may be live. Look at the profile on Instagram, or check again. Checking never publishes.")}
+          {t("This may be live. Check again, or look at the profile on Instagram and say if it is there. Neither publishes anything.")}
         </p>
       )}
       {earlier.length > 0 && (

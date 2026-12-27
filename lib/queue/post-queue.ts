@@ -9,13 +9,13 @@ export const POST_QUEUE_NAME = "post-publishing";
 
 export interface PublishJob {
   postId: string;
-  /** QueuedPost.publishStartedAt: which request to publish this job is for. */
+  /** QueuedPost.publishRequestedAt: which request to publish this job is for. */
   requestedAt: string;
 }
 
 let postQueue: Queue<PublishJob> | null = null;
 
-function getPostQueue(): Queue<PublishJob> {
+export function getPostQueue(): Queue<PublishJob> {
   postQueue ??= new Queue<PublishJob>(POST_QUEUE_NAME, {
     connection: getRedisConnection(),
     // What happened is kept with the post, and a finished job left behind

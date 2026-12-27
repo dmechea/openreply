@@ -3,14 +3,13 @@
  * publish and puts it on Instagram, once.
  *
  * What keeps it to once: each attempt records that it is about to ask
- * Instagram, and for which container, before it asks. From then on nobody asks
- * again on a guess. A lost answer or a restart is settled by reading the
- * container, which Instagram marks PUBLISHED when the post went out.
+ * Instagram, and for what, before it asks. After that nothing is asked again
+ * by itself, whatever Instagram answers, and a person's next click first looks
+ * for the post (find-live.ts) and stops when that cannot be told.
  */
 import { Prisma, type PublishStep } from "@/app/generated/prisma/client";
 import { prisma } from "@/lib/db/client";
 import { decryptToken } from "@/lib/meta/oauth";
-import { getUserMedia } from "@/lib/meta/client";
 import {
   createCarouselContainer,
   createSlideContainer,
@@ -20,24 +19,23 @@ import {
   type ContainerStatus,
 } from "@/lib/meta/publishing";
 import { enqueuePublish, type PublishJob } from "@/lib/queue/post-queue";
-import {
-  describeError,
-  isAnswer,
-  isClearRefusal,
-  isTemporary,
-  PublishProblem,
-} from "./publish-errors";
+import { findOnProfile, lookForPost, type LivePost } from "./find-live";
+import { describeError, isTemporary, NO_ERROR, provesNotOut, PublishProblem } from "./publish-errors";
 import type { StoredSlide } from "./queued-posts";
 
-/** Attempts per request to publish; only temporary faults use more than one. */
+/** Attempts per request; only temporary faults before asking to publish use more than one. */
 const MAX_ATTEMPTS = 3;
 const RETRY_DELAYS_MS = [30_000, 120_000];
 
 const SECOND = 1000;
 // An image is usually ready at once. Meta says to give up after five minutes.
 const PROCESSING_WAITS_MS = [0, 3, 5, 10, 20, 30, 60, 60, 60].map((s) => s * SECOND);
-// How long a container may take to show that its post went out.
-const CONFIRMING_WAITS_MS = [0, 5, 10, 15, 30].map((s) => s * SECOND);
+// How long a post may take to show up after an unclear answer.
+const CONFIRMING_WAITS_MS = [0, 5, 10, 15, 30, 60, 60, 60].map((s) => s * SECOND);
+/** Requests to publish one container before building a new one. */
+const MAX_ASKS_PER_CONTAINER = 2;
+/** How long after going live a post's missing link is still looked for. */
+const LINK_WINDOW_MS = 24 * 60 * 60 * SECOND;
 
 type Sleep = (ms: number) => Promise<void>;
 const realSleep: Sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -54,7 +52,7 @@ type Position = { step: PublishStep; slide: number | null };
 
 /** The post as this request left it: still publishing, and not asked for again since. */
 function inProgress({ postId, requestedAt }: PublishJob) {
-  return { id: postId, status: "PUBLISHING", publishStartedAt: new Date(requestedAt) } as const;
+  return { id: postId, status: "PUBLISHING", publishRequestedAt: new Date(requestedAt) } as const;
 }
 
 /**
@@ -71,8 +69,9 @@ async function holdPost(tx: Prisma.TransactionClient, job: PublishJob) {
 
 type Next =
   | { do: "nothing" }
+  | { do: "confirm"; post: Post; attempt: Attempt }
   // `retries`: how many more attempts this request may still make after it.
-  | { do: "confirm" | "attempt"; post: Post; attempt: Attempt; retries: number };
+  | { do: "attempt"; post: Post; attempt: Attempt; retries: number };
 
 /** Decides what a run of the job has to do from what earlier ones recorded. */
 function begin(job: PublishJob): Promise<Next> {
@@ -86,7 +85,7 @@ function begin(job: PublishJob): Promise<Next> {
     const made = post.attempts.filter((a) => a.requestedAt.getTime() === requestedAt.getTime()).length;
     const [last] = post.attempts;
     if (last?.publishAskedAt && (!last.outcome || last.outcome === "UNCONFIRMED")) {
-      return { do: "confirm", post, attempt: last, retries: MAX_ATTEMPTS - made };
+      return { do: "confirm", post, attempt: last };
     }
     if (last && !last.outcome) {
       await tx.publishAttempt.update({
@@ -113,15 +112,18 @@ function begin(job: PublishJob): Promise<Next> {
  * Records that this attempt is about to ask Instagram to publish a container.
  * Null when it must not: another run took over, or the request is over.
  */
-function claimAsking(job: PublishJob, attempt: Attempt, carouselContainerId: string) {
+function claimAsking(job: PublishJob, { caption }: Post, attempt: Attempt, containerId: string) {
   return prisma.$transaction(async (tx) => {
     if (!(await holdPost(tx, job))) return null;
     const [asking] = await tx.publishAttempt.updateManyAndReturn({
       where: { id: attempt.id, publishAskedAt: null, outcome: null },
-      data: { publishAskedAt: new Date() },
+      data: { publishAskedAt: new Date(), containerId, caption },
     });
     if (!asking) return null;
-    await tx.queuedPost.update({ where: { id: job.postId }, data: { carouselContainerId } });
+    await tx.queuedPost.update({
+      where: { id: job.postId },
+      data: { carouselContainerId: containerId },
+    });
     return asking;
   });
 }
@@ -130,35 +132,27 @@ function claimAsking(job: PublishJob, attempt: Attempt, carouselContainerId: str
 async function recordFailure(
   job: PublishJob,
   attempt: Attempt,
+  /** Null keeps what the attempt already says, which may be Instagram's own error. */
   error: unknown,
   {
     at,
     outcome = "FAILED",
     retry = false,
-    dropContainer = false,
   }: {
     at: Position;
     outcome?: "FAILED" | "UNCONFIRMED";
     /** Another attempt follows, so the post is still publishing. */
     retry?: boolean;
-    /** The container is known not to have gone out and is not to be used again. */
-    dropContainer?: boolean;
   }
 ) {
   return prisma.$transaction(async (tx) => {
     if (!(await holdPost(tx, job))) return false;
     const { count } = await tx.publishAttempt.updateMany({
       where: { id: attempt.id, OR: [{ outcome: null }, { outcome: "UNCONFIRMED" }] },
-      data: { ...describeError(error), ...at, outcome, finishedAt: new Date() },
+      data: { ...(error === null ? {} : describeError(error)), ...at, outcome, finishedAt: new Date() },
     });
     if (!count) return false;
-    await tx.queuedPost.update({
-      where: { id: job.postId },
-      data: {
-        ...(retry ? {} : { status: outcome }),
-        ...(dropContainer ? { carouselContainerId: null } : {}),
-      },
-    });
+    if (!retry) await tx.queuedPost.update({ where: { id: job.postId }, data: { status: outcome } });
     return true;
   });
 }
@@ -167,22 +161,19 @@ async function recordFailure(
 async function recordPublished(
   post: Post,
   attempt: Attempt,
-  { mediaId, permalink, publishedAt }: { mediaId: string | null; permalink: string | null; publishedAt: Date }
+  { mediaId, permalink, publishedAt }: LivePost,
+  note: string | null = null
 ) {
   await prisma.$transaction([
     prisma.publishAttempt.updateMany({
       where: { id: attempt.id },
       data: {
-        outcome: "PUBLISHED",
-        finishedAt: new Date(),
+        ...NO_ERROR,
+        message: note,
         step: null,
         slide: null,
-        code: null,
-        subcode: null,
-        title: null,
-        message: null,
-        detail: null,
-        traceId: null,
+        outcome: "PUBLISHED",
+        finishedAt: new Date(),
       },
     }),
     prisma.queuedPost.updateMany({
@@ -192,32 +183,7 @@ async function recordPublished(
   ]);
 }
 
-/** A post Instagram confirmed only through its container, which does not name the post. */
-async function recordFoundLive(post: Post, attempt: Attempt, { accessToken }: Credentials) {
-  const asked = [attempt, ...post.attempts].find((a) => a.publishAskedAt);
-  const askedAt = asked?.publishAskedAt ?? new Date();
-  let found;
-  try {
-    const matches = (await getUserMedia(accessToken)).filter(
-      (media) =>
-        media.media_type === "CAROUSEL_ALBUM" &&
-        media.caption?.trim() === post.caption.trim() &&
-        // Instagram's clock is not ours, and it counts in whole seconds.
-        new Date(media.timestamp).getTime() >= askedAt.getTime() - 60 * SECOND
-    );
-    if (matches.length === 1) found = matches[0];
-  } catch (error) {
-    // The post is live either way; it is only shown without its link.
-    console.error(`[Posts] Could not look up published post ${post.id}:`, error);
-  }
-  await recordPublished(post, attempt, {
-    mediaId: found?.id ?? null,
-    permalink: found?.permalink ?? null,
-    publishedAt: found ? new Date(found.timestamp) : askedAt,
-  });
-}
-
-function credentialsFor({ instagramAccount: account }: Post): Credentials {
+function credentialsFor({ instagramAccount: account }: Pick<Post, "instagramAccount">): Credentials {
   if (!account) throw new PublishProblem("The account is no longer connected to OpenReply");
   if (account.provider !== "META" || !account.accessToken) {
     throw new PublishProblem(`@${account.username} is not connected directly to Instagram`);
@@ -275,75 +241,84 @@ async function buildCarousel(post: Post, { accessToken, instagramId }: Credentia
   return containerId;
 }
 
-/** What the container says became of the request to publish it. */
-async function readOutcome(accessToken: string, containerId: string, waits: number[], sleep: Sleep) {
-  let status: ContainerStatus["status_code"] | "UNREADABLE" = "UNREADABLE";
-  for (const ms of waits) {
-    if (ms) await sleep(ms);
-    try {
-      status = (await getContainerStatus(accessToken, containerId)).status_code;
-    } catch {
-      status = "UNREADABLE";
-    }
-    if (status === "PUBLISHED" || status === "ERROR" || status === "EXPIRED") break;
-  }
-  return status;
-}
-
 /**
  * Settles an attempt that asked Instagram to publish and did not hear that it
- * worked. `error` is what it heard instead; without one, the worker stopped
- * before hearing anything. Says whether to try again.
+ * worked. `error` is what it heard instead; without one, an earlier run asked.
+ * Never asks again: what to do about a post that is not live is a person's call.
  */
-async function settle(
-  job: PublishJob,
-  post: Post,
-  attempt: Attempt,
-  containerId: string | null,
-  sleep: Sleep,
-  { error, reused = false, retries }: { error?: unknown; reused?: boolean; retries: number }
-): Promise<boolean> {
+async function settle(job: PublishJob, post: Post, attempt: Attempt, sleep: Sleep, error?: unknown) {
   const at: Position = { step: "PUBLISH", slide: null };
+  const known = (fallback: string) =>
+    error ?? (attempt.message === null ? new PublishProblem(fallback) : null);
+  if (provesNotOut(error)) {
+    await recordFailure(job, attempt, error, { at });
+    return;
+  }
+
   let credentials: Credentials;
   try {
     credentials = credentialsFor(post);
-    if (!containerId) throw new PublishProblem("OpenReply has no record of what it asked Instagram to publish");
   } catch (problem) {
-    await recordFailure(job, attempt, problem, { at, outcome: "UNCONFIRMED" });
-    return false;
+    await recordFailure(job, attempt, attempt.message === null ? (error ?? problem) : null, {
+      at,
+      outcome: "UNCONFIRMED",
+    });
+    return;
   }
 
-  const refused = isClearRefusal(error);
-  const waits = refused ? [0] : CONFIRMING_WAITS_MS;
-  const status = await readOutcome(credentials.accessToken, containerId, waits, sleep);
-
-  if (status === "PUBLISHED") {
-    await recordFoundLive(post, attempt, credentials);
-    return false;
+  let absent = false;
+  for (const ms of CONFIRMING_WAITS_MS) {
+    if (ms) await sleep(ms);
+    const look = await lookForPost(credentials.accessToken, post.id, attempt);
+    if (look.live) {
+      await recordPublished(post, attempt, look.live);
+      return;
+    }
+    const over = look.container === "ERROR" || look.container === "EXPIRED";
+    absent = look.profileRead && (over || look.container === "FINISHED");
+    if (absent && over) break;
   }
-  const notOut = refused || status === "FINISHED" || status === "ERROR" || status === "EXPIRED";
-  if (!notOut) {
-    await recordFailure(
-      job,
-      attempt,
-      error ?? new PublishProblem("OpenReply could not find out whether Instagram published this"),
-      { at, outcome: "UNCONFIRMED" }
-    );
-    return false;
-  }
-  // Without Instagram's own refusal, the container is kept: if it was
-  // published late after all, the next attempt sees that and stops.
-  const dropContainer = refused || status !== "FINISHED" || (reused && isAnswer(error));
-  const retry = retries > 0 && isAnswer(error) && isTemporary(error);
-  const recorded = await recordFailure(
+  await recordFailure(
     job,
     attempt,
-    isAnswer(error)
-      ? error
-      : new PublishProblem("Instagram's answer was lost, and it says the post did not go out"),
-    { at, retry, dropContainer }
+    known(
+      absent
+        ? "The worker stopped while Instagram was publishing, and the post is not on the profile"
+        : "OpenReply could not find out whether Instagram published this"
+    ),
+    { at, outcome: absent ? "FAILED" : "UNCONFIRMED" }
   );
-  return recorded && retry;
+}
+
+/**
+ * Looks for the post among everything Instagram was asked to publish for it
+ * before, including versions changed since. Throws when that cannot be told.
+ */
+async function findEarlier(post: Post, { accessToken }: Credentials) {
+  // The first request for each container: the post can be as old as that.
+  const asked = new Map<string, Attempt>();
+  for (const attempt of post.attempts) {
+    if (attempt.publishAskedAt && attempt.containerId) asked.set(attempt.containerId, attempt);
+  }
+  let reusable: string | null = null;
+  for (const [containerId, attempt] of asked) {
+    const look = await lookForPost(accessToken, post.id, attempt);
+    if (look.live) {
+      const changed = containerId !== post.carouselContainerId && post.carouselContainerId === null;
+      return { live: look.live, changed, reusable };
+    }
+    if (!look.profileRead) throw look.error;
+    if (look.container === "IN_PROGRESS") {
+      throw new PublishProblem("Instagram is still working on the last attempt. Try again in a few minutes");
+    }
+    // One Instagram no longer knows is settled by the profile alone.
+    if (look.container === null && isTemporary(look.error)) throw look.error;
+    if (containerId === post.carouselContainerId && look.container === "FINISHED") {
+      const asks = post.attempts.filter((a) => a.containerId === containerId).length;
+      if (asks < MAX_ASKS_PER_CONTAINER) reusable = containerId;
+    }
+  }
+  return { live: null, changed: false, reusable };
 }
 
 /** One attempt from start to end. Says whether to try again. */
@@ -356,51 +331,74 @@ async function runAttempt(
 ): Promise<boolean> {
   const at: Position = { step: "CHECK_ACCOUNT", slide: null };
   let credentials: Credentials;
-  let containerId: string | null = null;
-  let reused = false;
+  let containerId: string;
   try {
     credentials = credentialsFor(post);
-    if (post.carouselContainerId) {
-      // Asked for before without a clear answer. It may have gone out since.
-      at.step = "CHECK_LAST_ATTEMPT";
-      const { status_code: status } = await getContainerStatus(
-        credentials.accessToken,
-        post.carouselContainerId
-      );
-      if (status === "PUBLISHED") {
-        await recordFoundLive(post, attempt, credentials);
-        return false;
-      }
-      if (status === "IN_PROGRESS") {
-        throw new PublishProblem("Instagram is still working on the last attempt. Try again in a few minutes");
-      }
-      if (status === "FINISHED") {
-        containerId = post.carouselContainerId;
-        reused = true;
-      }
+    at.step = "CHECK_LAST_ATTEMPT";
+    const earlier = await findEarlier(post, credentials);
+    if (earlier.live) {
+      const note = earlier.changed
+        ? "An earlier version of this post was already live, so the changed one was not published"
+        : null;
+      await recordPublished(post, attempt, earlier.live, note);
+      return false;
     }
-    containerId ??= await buildCarousel(post, credentials, at, sleep);
+    containerId = earlier.reusable ?? (await buildCarousel(post, credentials, at, sleep));
   } catch (error) {
     const retry = retries > 0 && isTemporary(error);
     return (await recordFailure(job, attempt, error, { at, retry })) && retry;
   }
 
-  const asking = await claimAsking(job, attempt, containerId);
+  const asking = await claimAsking(job, post, attempt, containerId);
   if (!asking) return false;
   let mediaId: string;
   try {
     mediaId = await publishContainer(credentials.accessToken, credentials.instagramId, containerId);
   } catch (error) {
-    return settle(job, post, asking, containerId, sleep, { error, reused, retries });
+    await settle(job, post, asking, sleep, error);
+    return false;
   }
   await recordPublished(post, attempt, { mediaId, permalink: null, publishedAt: new Date() });
-  try {
-    const permalink = await getPermalink(credentials.accessToken, mediaId);
-    await prisma.queuedPost.updateMany({ where: { id: post.id }, data: { permalink } });
-  } catch (error) {
-    console.error(`[Posts] Could not read the link of published post ${post.id}:`, error);
-  }
+  await fillLink(post.id);
   return false;
+}
+
+/** Reads a live post's link, finding the post on the profile first if need be. */
+async function fillLink(postId: string) {
+  try {
+    const post = await prisma.queuedPost.findUniqueOrThrow({
+      where: { id: postId },
+      include: withEverything,
+    });
+    const { accessToken } = credentialsFor(post);
+    if (post.mediaId) {
+      const permalink = await getPermalink(accessToken, post.mediaId);
+      if (permalink) await prisma.queuedPost.update({ where: { id: postId }, data: { permalink } });
+      return;
+    }
+    const asked = post.attempts.find((a) => a.publishAskedAt);
+    const found = asked && (await findOnProfile(accessToken, postId, asked));
+    if (found) await prisma.queuedPost.update({ where: { id: postId }, data: found });
+  } catch (error) {
+    // The post is live either way; it is only shown without its link.
+    console.error(`[Posts] Could not read the link of published post ${postId}:`, error);
+  }
+}
+
+/** Tries again for links that could not be read when their posts went live. */
+export async function fillMissingLinks() {
+  const posts = await prisma.queuedPost.findMany({
+    where: {
+      status: "PUBLISHED",
+      permalink: null,
+      instagramAccountId: { not: null },
+      // By then it is not coming, and the post is there to be seen anyway.
+      updatedAt: { gte: new Date(Date.now() - LINK_WINDOW_MS) },
+    },
+    select: { id: true },
+    take: 20,
+  });
+  for (const { id } of posts) await fillLink(id);
 }
 
 /**
@@ -411,12 +409,8 @@ export async function publishQueuedPost(job: PublishJob, { sleep = realSleep }: 
   for (let retried = 0; ; retried += 1) {
     const next = await begin(job);
     if (next.do === "nothing") return;
-    const { post, attempt, retries } = next;
-    const again =
-      next.do === "confirm"
-        ? await settle(job, post, attempt, post.carouselContainerId, sleep, { retries })
-        : await runAttempt(job, post, attempt, sleep, retries);
-    if (!again) return;
+    if (next.do === "confirm") return settle(job, next.post, next.attempt, sleep);
+    if (!(await runAttempt(job, next.post, next.attempt, sleep, next.retries))) return;
     await sleep(RETRY_DELAYS_MS[Math.min(retried, RETRY_DELAYS_MS.length - 1)]);
   }
 }
@@ -427,10 +421,10 @@ export async function publishQueuedPost(job: PublishJob, { sleep = realSleep }: 
  */
 export async function resumePublishing() {
   const posts = await prisma.queuedPost.findMany({
-    where: { status: "PUBLISHING", publishStartedAt: { not: null } },
-    select: { id: true, publishStartedAt: true },
+    where: { status: "PUBLISHING", publishRequestedAt: { not: null } },
+    select: { id: true, publishRequestedAt: true },
   });
-  for (const { id, publishStartedAt } of posts) {
-    await enqueuePublish({ postId: id, requestedAt: publishStartedAt!.toISOString() });
+  for (const { id, publishRequestedAt } of posts) {
+    await enqueuePublish({ postId: id, requestedAt: publishRequestedAt!.toISOString() });
   }
 }

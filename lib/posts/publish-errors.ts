@@ -23,8 +23,7 @@ const FINAL_SUBCODES = new Set([2207042, 2207050, 2207051]);
 // Rate limits, permission and login. Instagram marks some of them transient,
 // but not on the scale of a retry in minutes.
 const FINAL_CODES = new Set([4, 10, 17, 32, 190, 200, 368, 613]);
-// Instagram uses these for faults of its own, and has been seen to do what was
-// asked all the same, so they do not prove that nothing happened.
+// Instagram uses these for faults of its own.
 const VAGUE_CODES = new Set([-2, -1, 1, 2]);
 
 const RECONNECT_CODES = new Set([10, 190, 200]);
@@ -46,20 +45,34 @@ export function isTemporary(error: unknown): boolean {
   return transient || (subcode === undefined && VAGUE_CODES.has(code));
 }
 
-/** Whether Instagram described the error, rather than the answer being lost. */
-export function isAnswer(error: unknown): boolean {
-  return error instanceof MetaApiError && error.details !== undefined;
+/**
+ * Whether an error on publishing proves that the post did not go out. Only a
+ * missing permission or login does: Instagram has been seen to answer with
+ * other errors, clear ones included, about posts that were live. Stricter than
+ * isConfirmedSendRejection (lib/instagram/delivery-errors.ts), which is about
+ * DMs, because a post out twice is public.
+ */
+export function provesNotOut(error: unknown): boolean {
+  return (
+    error instanceof MetaApiError &&
+    error.details !== undefined &&
+    error.details.status < 500 &&
+    needsReconnect(error.details.code)
+  );
 }
 
-/** Whether the error alone proves that Instagram did not do what was asked. */
-export function isClearRefusal(error: unknown): boolean {
-  if (!(error instanceof MetaApiError) || !error.details) return false;
-  return error.details.status < 500 && !VAGUE_CODES.has(error.details.code);
-}
+/** The error fields of an attempt that met none. */
+export const NO_ERROR = {
+  code: null,
+  subcode: null,
+  title: null,
+  message: null,
+  detail: null,
+  traceId: null,
+};
 
 /** The parts of an error kept with the attempt. */
 export function describeError(error: unknown) {
-  const blank = { code: null, subcode: null, title: null, detail: null, traceId: null };
   if (error instanceof MetaApiError && error.details) {
     const { code, subcode, title, userMessage, message, traceId } = error.details;
     return {
@@ -72,10 +85,10 @@ export function describeError(error: unknown) {
     };
   }
   if (error instanceof PublishProblem) {
-    return { ...blank, subcode: error.subcode ?? null, message: error.message };
+    return { ...NO_ERROR, subcode: error.subcode ?? null, message: error.message };
   }
   return {
-    ...blank,
+    ...NO_ERROR,
     message: "Instagram did not answer, or the answer could not be read",
     detail: error instanceof Error ? error.message : String(error),
   };

@@ -8,7 +8,7 @@ CREATE TYPE "PublishStep" AS ENUM ('CHECK_ACCOUNT', 'CHECK_LAST_ATTEMPT', 'CREAT
 ALTER TABLE "QueuedPost" ADD COLUMN     "carouselContainerId" TEXT,
 ADD COLUMN     "mediaId" TEXT,
 ADD COLUMN     "permalink" TEXT,
-ADD COLUMN     "publishStartedAt" TIMESTAMP(3),
+ADD COLUMN     "publishRequestedAt" TIMESTAMP(3),
 ADD COLUMN     "publishedAt" TIMESTAMP(3);
 
 -- CreateTable
@@ -18,6 +18,8 @@ CREATE TABLE "PublishAttempt" (
     "requestedAt" TIMESTAMP(3) NOT NULL,
     "startedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "publishAskedAt" TIMESTAMP(3),
+    "containerId" TEXT,
+    "caption" TEXT,
     "finishedAt" TIMESTAMP(3),
     "outcome" "PublishOutcome",
     "step" "PublishStep",

@@ -2,16 +2,13 @@ import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { requestPublish } from "@/lib/posts/request-publish";
 import { canManageWorkspace, getCurrentWorkspaceContext } from "@/lib/workspace-access";
+import { failure } from "../failure";
 
 export const dynamic = "force-dynamic";
 
 const bodySchema = z.object({ id: z.string().min(1), version: z.string().min(1) }).strict();
 
 const STATUS = { not_found: 404, refused: 409, unavailable: 503 };
-
-function failure(error: string, status: number) {
-  return NextResponse.json({ success: false, error }, { status });
-}
 
 // The Posts page's Publish now, and Check again on an unconfirmed post. The
 // worker does the work; the page follows the post's status.

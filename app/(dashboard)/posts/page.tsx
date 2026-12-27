@@ -120,17 +120,20 @@ export default function PostsPage() {
     setBusy(null);
   }
 
+  function send(path: string, body: unknown) {
+    return fetch(`/api/queued-posts/${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+
   function publish({ id, version }: QueuedPostView) {
-    return change(
-      id,
-      () =>
-        fetch("/api/queued-posts/publish", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id, version }),
-        }),
-      t("Could not publish the post")
-    );
+    return change(id, () => send("publish", { id, version }), t("Could not publish the post"));
+  }
+
+  function resolve({ id, version }: QueuedPostView, live: boolean) {
+    return change(id, () => send("resolve", { id, version, live }), t("Could not update the post"));
   }
 
   async function remove(id: string) {
@@ -219,6 +222,20 @@ export default function PostsPage() {
                 )}
               </div>
               <PublishAttempts post={post} />
+              {canManage && post.resolvable && (
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {([true, false] as const).map((live) => (
+                    <button
+                      key={String(live)}
+                      onClick={() => void resolve(post, live)}
+                      disabled={busy !== null}
+                      className="rounded border border-border px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:border-border-hover hover:text-foreground disabled:opacity-50"
+                    >
+                      {live ? t("It is on Instagram") : t("It is not on Instagram")}
+                    </button>
+                  ))}
+                </div>
+              )}
               <div className="mt-4 flex gap-2 overflow-x-auto pb-2">
                 {post.slides.map((slide, index) => (
                   <Slide key={`${index}:${slide.url}`} {...slide} number={index + 1} />

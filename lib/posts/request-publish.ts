@@ -6,6 +6,7 @@
 import { prisma } from "@/lib/db/client";
 import { canWorkerPublish } from "@/lib/ops/worker-health";
 import { enqueuePublish } from "@/lib/queue/post-queue";
+import { actionFor } from "./queued-posts";
 
 // The Redis client waits for a lost connection for as long as it takes, which
 // is longer than anyone waits for a button.
@@ -40,11 +41,13 @@ export async function requestPublish(
     select: { status: true, updatedAt: true, accountUsername: true, instagramAccountId: true },
   });
   if (!post) return refuse("not_found", "Post not found");
-  if (post.status === "PUBLISHING" || post.status === "PUBLISHED") {
-    return refuse("refused", `This post is already ${post.status.toLowerCase()}`);
-  }
-  if (!post.instagramAccountId) {
-    return refuse("refused", `@${post.accountUsername} is no longer connected. Connect it and line the post up again`);
+  if (!actionFor(post)) {
+    return refuse(
+      "refused",
+      post.status === "PUBLISHING" || post.status === "PUBLISHED"
+        ? `This post is already ${post.status.toLowerCase()}`
+        : `@${post.accountUsername} is no longer connected. Connect it and line the post up again`
+    );
   }
   if (post.updatedAt.toISOString() !== version) {
     return refuse("refused", "This post has changed since you opened the page. Check it and try again");
@@ -56,15 +59,15 @@ export async function requestPublish(
     );
   }
 
-  const publishStartedAt = new Date();
+  const publishRequestedAt = new Date();
   const { count } = await prisma.queuedPost.updateMany({
     where: { id: postId, workspaceId, status: post.status, updatedAt: post.updatedAt },
-    data: { status: "PUBLISHING", publishStartedAt },
+    data: { status: "PUBLISHING", publishRequestedAt },
   });
   if (!count) return refuse("refused", "This post was changed at the same time. Check it and try again");
 
   try {
-    await inTime(enqueuePublish({ postId, requestedAt: publishStartedAt.toISOString() }));
+    await inTime(enqueuePublish({ postId, requestedAt: publishRequestedAt.toISOString() }));
   } catch (error) {
     console.error(`[Posts] Could not queue post ${postId}:`, error);
     // Give the post back. A job that got through after all finds its request
@@ -73,10 +76,10 @@ export async function requestPublish(
       where: {
         id: postId,
         status: "PUBLISHING",
-        publishStartedAt,
-        attempts: { none: { requestedAt: publishStartedAt } },
+        publishRequestedAt,
+        attempts: { none: { requestedAt: publishRequestedAt } },
       },
-      data: { status: post.status, publishStartedAt: null },
+      data: { status: post.status, publishRequestedAt: null },
     });
     if (returned) {
       return refuse("unavailable", "OpenReply's queue could not be reached. Nothing was sent to Instagram");
