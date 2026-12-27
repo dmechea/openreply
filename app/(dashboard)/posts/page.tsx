@@ -218,13 +218,13 @@ export default function PostsPage() {
                   </button>
                 )}
               </div>
+              <PublishAttempts post={post} />
               <div className="mt-4 flex gap-2 overflow-x-auto pb-2">
                 {post.slides.map((slide, index) => (
                   <Slide key={`${index}:${slide.url}`} {...slide} number={index + 1} />
                 ))}
               </div>
               <p className="mt-3 whitespace-pre-wrap break-words text-sm text-muted">{post.caption}</p>
-              <PublishAttempts post={post} />
             </li>
           ))}
         </ul>
