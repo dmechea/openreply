@@ -1,12 +1,16 @@
 import { createDMWorker } from "@/lib/queue/dm-worker";
+import { createPostWorker } from "@/lib/queue/post-worker";
+import { fillMissingLinks, resumePublishing } from "@/lib/posts/publish-post";
 import { recordWorkerHeartbeat } from "@/lib/ops/worker-health";
 import { reconcileComments } from "@/lib/polling/comment-reconciler";
 import { attachPendingNextReels } from "@/lib/automation/attach-next-reel";
 import os from "node:os";
 
 const worker = createDMWorker();
+const postWorker = createPostWorker();
 const startedAt = new Date().toISOString();
 const HEARTBEAT_INTERVAL_MS = 30_000;
+const POSTS_INTERVAL_MS = 60_000;
 // Polling safety net for comments that webhooks miss. Runs in the worker because
 // it must fire every few minutes and Vercel's free crons only run once a day.
 const POLL_INTERVAL_MS = Number(
@@ -21,6 +25,7 @@ async function heartbeat() {
       pid: process.pid,
       hostname: os.hostname(),
       startedAt,
+      publishes: true,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -48,11 +53,27 @@ async function poll() {
 setTimeout(() => void poll(), 10_000);
 const pollTimer = setInterval(() => void poll(), POLL_INTERVAL_MS);
 
+// Posts a stopped worker left halfway or whose job was lost, and links that
+// could not be read when their post went live.
+async function followUpPosts() {
+  try {
+    await resumePublishing();
+    await fillMissingLinks();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    console.error("[Post Worker] Could not follow up on posts:", message);
+  }
+}
+
+void followUpPosts();
+const postsTimer = setInterval(() => void followUpPosts(), POSTS_INTERVAL_MS);
+
 async function shutdown(signal: string) {
   console.log(`[DM Worker] ${signal} received, closing worker`);
   clearInterval(heartbeatTimer);
   clearInterval(pollTimer);
-  await worker.close();
+  clearInterval(postsTimer);
+  await Promise.all([worker.close(), postWorker.close()]);
   process.exit(0);
 }
 

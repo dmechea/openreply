@@ -9,6 +9,7 @@ OpenReply uses the official Instagram API to send a private reply to someone who
 - `instagram_business_basic`
 - `instagram_business_manage_comments`
 - `instagram_business_manage_messages`
+- `instagram_business_content_publish`
 
 ## Permission justifications
 
@@ -19,6 +20,8 @@ Paste these into the App Review request, adjusted to your wording.
 `instagram_business_manage_comments`. When a follower comments a keyword the account owner configured on the owner's own post or reel, we receive the comment through the comments webhook and, if the owner enabled it, post a public reply under that comment. We only act on comments on the connecting account's own media.
 
 `instagram_business_manage_messages`. After a follower comments a configured keyword, we send that follower a one-time private reply with content the account owner set up, typically a link or answer the follower asked for by commenting. This is the standard Instagram comment-to-DM flow. We send one reply per matching comment and respect Meta's rate limits.
+
+`instagram_business_content_publish`. The account owner lines up a carousel of their own images in OpenReply and clicks Publish now. We then publish that carousel to the account they chose. Nothing is published without that click.
 
 ## Screencast script
 

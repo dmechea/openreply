@@ -23,8 +23,17 @@ Each suite builds its schema from `prisma/migrations`, the way
 drops it at the end. Suites can run side by side against one server, and the
 database never holds anything worth keeping.
 
-Set `REQUIRE_TEST_DATABASE=1` to turn a missing `TEST_DATABASE_URL` into a
-failure instead of a skip, for example in a pre-push hook.
+The suite for the publishing queue also needs a Redis, and is skipped without
+`TEST_REDIS_URL`:
+
+```bash
+docker run --rm -d --name openreply-test-redis -p 56439:6379 redis:7
+export TEST_REDIS_URL=redis://localhost:56439
+```
+
+Set `REQUIRE_TEST_DATABASE=1` to turn a missing `TEST_DATABASE_URL` or
+`TEST_REDIS_URL` into a failure instead of a skip, for example in a pre-push
+hook.
 
 ## What the suites fake
 
@@ -38,7 +47,11 @@ The suites built on the helpers in `__tests__/support/` fake only two things:
   The workspace-access rules built on it stay real.
 
 Everything else is real, including Postgres (`__tests__/support/database.ts`)
-and the seed helpers in `__tests__/support/fixtures.ts`. The older
+and the seed helpers in `__tests__/support/fixtures.ts`. One exception:
+`__tests__/publish-posts.db.test.ts` replaces the publishing queue and the
+worker's heartbeat, so that it can run a job by hand, twice at once or after a
+restart. `__tests__/publish-queue.db.test.ts` covers both for real, on Redis.
+The older
 `__tests__/tracked-link-order.db.test.ts` predates these helpers: it sets up
 its own schema and Prisma client instead of using
 `__tests__/support/database.ts`, and also fakes `@/lib/workspace-access`,

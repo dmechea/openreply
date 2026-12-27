@@ -1,12 +1,9 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { listQueuedPosts, unqueuePost } from "@/lib/posts/queued-posts";
 import { canManageWorkspace, getCurrentWorkspaceContext } from "@/lib/workspace-access";
+import { failure } from "./failure";
 
 export const dynamic = "force-dynamic";
-
-function failure(error: string, status: number) {
-  return NextResponse.json({ success: false, error }, { status });
-}
 
 // The Posts page: what is lined up to be published.
 export async function GET(request: NextRequest) {

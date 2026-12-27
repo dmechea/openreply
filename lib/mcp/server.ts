@@ -584,7 +584,7 @@ export async function createMcpServer(
       "list_queued_posts",
       {
         description:
-          "Carousels lined up in OpenReply to be published, newest first: every one not yet published and the most recent published ones, with their account, slides, caption, reference and status: READY, PUBLISHING, PUBLISHED, FAILED or UNCONFIRMED (Instagram never said whether it went out). For what is already on Instagram use list_posts.",
+          "Carousels lined up in OpenReply to be published, newest first: every one not yet published and the most recent published ones, with their account, slides, caption, reference and status: READY, PUBLISHING, PUBLISHED, FAILED or UNCONFIRMED (Instagram never said whether it went out). Attempts, newest first, carry the step, slide and Instagram's own error; published posts carry their permalink. Only a person can publish one, with Publish now on the Posts page. For what is already on Instagram use list_posts.",
         inputSchema: z
           .object({
             instagramAccount: instagramAccount.describe(

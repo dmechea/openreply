@@ -532,11 +532,21 @@ model QueuedPost {
   /// In order: { url, altText }[] (lib/posts/queued-posts.ts).
   slides             Json
   status             QueuedPostStatus @default(READY)
+  /// When someone last asked for it to be published, or checked again. Names
+  /// that request, so work left over from an earlier one does nothing.
+  publishRequestedAt DateTime?
+  /// The carousel container Instagram was last asked to publish. Null when the
+  /// post has changed since, as it then holds the old slides.
+  carouselContainerId String?
+  mediaId            String?
+  permalink          String?
+  publishedAt        DateTime?
   createdAt          DateTime         @default(now())
   updatedAt          DateTime         @updatedAt
 
   workspace        Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   instagramAccount InstagramAccount? @relation(fields: [instagramAccountId], references: [id], onDelete: SetNull)
+  attempts         PublishAttempt[]
 
   @@unique([workspaceId, reference])
   @@index([workspaceId, createdAt])
@@ -550,4 +560,52 @@ enum QueuedPostStatus {
   FAILED
   /// Instagram never said whether it went out. Never retried unchecked.
   UNCONFIRMED
+}
+
+/// One try at publishing a queued post, with Instagram's own error when it
+/// failed. Kept after the post succeeds.
+model PublishAttempt {
+  id                 String          @id @default(cuid())
+  queuedPostId       String
+  /// The request it belongs to: QueuedPost.publishRequestedAt at the time.
+  requestedAt        DateTime
+  startedAt          DateTime        @default(now())
+  /// Set just before Instagram is asked to publish, once per attempt.
+  publishAskedAt     DateTime?
+  /// What Instagram was asked to publish, for finding out later whether it
+  /// went out, even if the post has changed since.
+  containerId        String?
+  caption            String?
+  finishedAt         DateTime?
+  outcome            PublishOutcome?
+  step               PublishStep?
+  /// The slide it failed on, counted from 1.
+  slide              Int?
+  code               Int?
+  subcode            Int?
+  title              String?
+  message            String?
+  /// Instagram's technical message, when it also gave one for people.
+  detail             String?
+  traceId            String?
+
+  queuedPost QueuedPost @relation(fields: [queuedPostId], references: [id], onDelete: Cascade)
+
+  @@index([queuedPostId, startedAt])
+}
+
+enum PublishOutcome {
+  PUBLISHED
+  FAILED
+  UNCONFIRMED
+}
+
+enum PublishStep {
+  CHECK_ACCOUNT
+  CHECK_LAST_ATTEMPT
+  CREATE_SLIDE
+  PROCESS_SLIDE
+  CREATE_CAROUSEL
+  PROCESS_CAROUSEL
+  PUBLISH
 }
