@@ -12,8 +12,6 @@ import StatusBadge from "@/components/status-badge";
 import { useI18n } from "@/lib/i18n/provider";
 import type { QueuedPostView } from "@/lib/posts/queued-posts";
 
-const REMOVABLE = ["READY", "FAILED"];
-
 function Slide({ url, altText, number }: { url: string; altText: string | null; number: number }) {
   const { t } = useI18n();
   const [failed, setFailed] = useState(false);
@@ -154,7 +152,7 @@ export default function PostsPage() {
                     }),
                   })}
                 </span>
-                {canManage && REMOVABLE.includes(post.status) && (
+                {canManage && post.removable && (
                   <button
                     onClick={() => void remove(post.id)}
                     disabled={removing !== null}

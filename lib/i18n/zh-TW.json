@@ -469,7 +469,7 @@
   "these words": "這些關鍵字",
   "your link": "你的連結",
   "{client} will be able to create and edit campaigns, and switch them on or off.": "{client} 將能建立和編輯活動，並啟用或暫停活動。",
-  "{client} will be able to line up posts for you to publish, and remove them. It can't publish them.": "{client} 將能為您排入待發布的貼文，並將其移除，但無法發布。",
+  "{client} will be able to line up posts for you to publish, and remove them. It can't publish them.": "{client} 將能為你排入待發布的貼文，並將其移除，但無法發布。",
   "{client} will be able to see your campaigns and their results, your posts and reels, and your DM conversations.": "{client} 將能查看你的活動與成效、你的貼文和 Reels，以及你的私訊對話。",
   "{client} will be able to send DMs from your account. It will ask you before each one.": "{client} 將能從你的帳號傳送私訊。每次傳送前都會先詢問你。",
   "{count} accounts": "{count} 個帳號",

@@ -5,7 +5,8 @@ CREATE TYPE "QueuedPostStatus" AS ENUM ('READY', 'PUBLISHING', 'PUBLISHED', 'FAI
 CREATE TABLE "QueuedPost" (
     "id" TEXT NOT NULL,
     "workspaceId" TEXT NOT NULL,
-    "instagramAccountId" TEXT NOT NULL,
+    "instagramAccountId" TEXT,
+    "accountUsername" TEXT NOT NULL,
     "reference" TEXT,
     "caption" TEXT NOT NULL,
     "slides" JSONB NOT NULL,
@@ -29,5 +30,5 @@ CREATE UNIQUE INDEX "QueuedPost_workspaceId_reference_key" ON "QueuedPost"("work
 ALTER TABLE "QueuedPost" ADD CONSTRAINT "QueuedPost_workspaceId_fkey" FOREIGN KEY ("workspaceId") REFERENCES "Workspace"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "QueuedPost" ADD CONSTRAINT "QueuedPost_instagramAccountId_fkey" FOREIGN KEY ("instagramAccountId") REFERENCES "InstagramAccount"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "QueuedPost" ADD CONSTRAINT "QueuedPost_instagramAccountId_fkey" FOREIGN KEY ("instagramAccountId") REFERENCES "InstagramAccount"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 

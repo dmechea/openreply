@@ -10,24 +10,37 @@ import { prisma } from "@/lib/db/client";
 
 // Instagram's own limits, checked here so a post that could never be
 // published is refused while whoever made it can still fix it.
-const MIN_SLIDES = 2;
-const MAX_SLIDES = 20;
-const MAX_CAPTION = 2200;
-const MAX_HASHTAGS = 30;
-const MAX_MENTIONS = 20;
+export const MIN_SLIDES = 2;
+export const MAX_SLIDES = 20;
+export const MAX_CAPTION = 2200;
+export const MAX_HASHTAGS = 30;
+export const MAX_MENTIONS = 20;
 const MAX_ALT_TEXT = 1000;
 
-const LIST_LIMIT = 50;
+/** How many published posts a list carries; those not yet published are always all in it. */
+export const PUBLISHED_LIMIT = 50;
 
 /** A post in one of these has not started going out, so it can still change. */
 const CHANGEABLE: QueuedPostStatus[] = ["READY", "FAILED"];
+
+/**
+ * Whether a host could be on the public internet: a full domain name, not an
+ * IP address or a name that only means something on a private network.
+ */
+function isPublicHost(hostname: string) {
+  const host = hostname.replace(/\.$/, "");
+  if (!host.includes(".") || /^[\d.]+$/.test(host)) return false;
+  return !/\.(localhost|local|internal|lan|home\.arpa)$/.test(host);
+}
 
 function isPublicHttpsAddress(value: string) {
   // Instagram asks for addresses of plain ASCII characters only.
   if (!/^[\x21-\x7e]+$/.test(value)) return false;
   try {
     const url = new URL(value);
-    return url.protocol === "https:" && !url.username && !url.password;
+    return (
+      url.protocol === "https:" && !url.username && !url.password && isPublicHost(url.hostname)
+    );
   } catch {
     return false;
   }
@@ -80,10 +93,11 @@ function view(post: StoredPost) {
   return {
     id: post.id,
     reference: post.reference,
-    account: post.instagramAccount,
+    account: post.instagramAccount ?? { id: null, username: post.accountUsername },
     caption: post.caption,
     slides: post.slides as StoredSlide[],
     status: post.status,
+    removable: CHANGEABLE.includes(post.status),
     createdAt: post.createdAt.toISOString(),
   };
 }
@@ -117,6 +131,7 @@ export async function queuePost(
 
   const content = {
     instagramAccountId: account.id,
+    accountUsername: account.username,
     caption,
     slides: slides.map(({ url, altText }): StoredSlide => ({ url, altText: altText?.trim() || null })),
   };
@@ -161,18 +176,37 @@ export async function queuePost(
   return { ok: false, message: "The post was being changed at the same time. Try again." };
 }
 
-/** The workspace's queued posts, newest first. */
+/**
+ * The workspace's queued posts, newest first: every one not yet published,
+ * so none can be forgotten, and the most recent of those that are.
+ */
 export async function listQueuedPosts(
   workspaceId: string,
-  { instagramAccountId, limit = LIST_LIMIT }: { instagramAccountId?: string; limit?: number } = {}
+  {
+    instagramAccountId,
+    publishedLimit = PUBLISHED_LIMIT,
+  }: { instagramAccountId?: string; publishedLimit?: number } = {}
 ) {
-  const posts = await prisma.queuedPost.findMany({
-    where: { workspaceId, instagramAccountId },
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: Math.min(limit, LIST_LIMIT),
-    include: withAccount,
-  });
-  return posts.map(view);
+  const newestFirst = [{ createdAt: "desc" }, { id: "desc" }] satisfies Prisma.QueuedPostOrderByWithRelationInput[];
+  const where = { workspaceId, instagramAccountId };
+  const [unpublished, published] = await Promise.all([
+    prisma.queuedPost.findMany({
+      where: { ...where, status: { not: "PUBLISHED" } },
+      orderBy: newestFirst,
+      include: withAccount,
+    }),
+    prisma.queuedPost.findMany({
+      where: { ...where, status: "PUBLISHED" },
+      orderBy: newestFirst,
+      take: publishedLimit,
+      include: withAccount,
+    }),
+  ]);
+  // A post published between the two reads can be in both.
+  const posts = new Map([...unpublished, ...published].map((post) => [post.id, post]));
+  return [...posts.values()]
+    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+    .map(view);
 }
 
 /** Take a post out of the queue; refused once it has started going out. */

@@ -520,7 +520,11 @@ enum OAuthTokenKind {
 model QueuedPost {
   id                 String           @id @default(cuid())
   workspaceId        String
-  instagramAccountId String
+  /// Null once the account is disconnected. The post stays, so one that was
+  /// published is still known to be after reconnecting.
+  instagramAccountId String?
+  /// The account's username when the post was last queued.
+  accountUsername    String
   /// The caller's own name for the post. Queuing the same one again updates
   /// the post instead of adding another.
   reference          String?
@@ -532,7 +536,7 @@ model QueuedPost {
   updatedAt          DateTime         @updatedAt
 
   workspace        Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  instagramAccount InstagramAccount @relation(fields: [instagramAccountId], references: [id], onDelete: Cascade)
+  instagramAccount InstagramAccount? @relation(fields: [instagramAccountId], references: [id], onDelete: SetNull)
 
   @@unique([workspaceId, reference])
   @@index([workspaceId, createdAt])

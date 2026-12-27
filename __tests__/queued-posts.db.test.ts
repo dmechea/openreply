@@ -19,6 +19,7 @@ vi.mock("@/lib/db/client", async () => (await import("./support/database")).pris
 vi.mock("@/lib/auth", async () => (await import("./support/session")).authModule);
 
 import { handleMcpRequest } from "../lib/mcp/handler";
+import { POST as disconnect } from "../app/api/instagram/disconnect/route";
 import { DELETE, GET } from "../app/api/queued-posts/route";
 
 const TOOLS = ["list_queued_posts", "queue_post", "unqueue_post"];
@@ -26,10 +27,11 @@ const TOOLS = ["list_queued_posts", "queue_post", "unqueue_post"];
 type QueuedPost = {
   id: string;
   reference: string | null;
-  account: { id: string; username: string };
+  account: { id: string | null; username: string };
   caption: string;
   slides: { url: string; altText: string | null }[];
   status: string;
+  removable: boolean;
   createdAt: string;
 };
 
@@ -198,6 +200,21 @@ describe.skipIf(!hasTestDatabase)("queued posts", () => {
       ["a slide over plain http", { slides: [...slides(1), { url: "http://media.example/2.jpg" }] }],
       ["a slide that is not an address", { slides: [...slides(1), { url: "slide-2.jpg" }] }],
       ["an address with a login in it", { slides: [...slides(1), { url: "https://a:b@media.example/2.jpg" }] }],
+      ...[
+        "localhost",
+        "app.localhost",
+        "nas.local",
+        "bucket.internal",
+        "media",
+        "192.168.1.5",
+        "8.8.8.8",
+        "2130706433",
+        "[::1]",
+        "localhost.",
+      ].map((host): [string, Record<string, unknown>] => [
+        `an address Instagram cannot reach (${host})`,
+        { slides: [...slides(1), { url: `https://${host}/2.jpg` }] },
+      ]),
       ["an address with non-ASCII characters", { slides: [...slides(1), { url: "https://media.example/é.jpg" }] }],
       ["a caption over 2,200 characters", { caption: "a".repeat(2201) }],
       ["31 hashtags", { caption: Array.from({ length: 31 }, (_, i) => `#tag${i}`).join(" ") }],
@@ -275,6 +292,23 @@ describe.skipIf(!hasTestDatabase)("queued posts", () => {
       expect((await queued({ instagramAccount: "@LoadPath" })).map((p) => p.id)).toEqual([first.post.id]);
     });
 
+    it("always shows every post not yet published, however many have been since", async () => {
+      const waiting = await queue({ caption: "waiting" });
+      for (const caption of ["older", "newer"]) {
+        const { post } = await queue({ caption });
+        await setStatus(post.id, "PUBLISHED");
+      }
+      expect((await queued({ publishedLimit: 1 })).map((p) => p.caption)).toEqual(["newer", "waiting"]);
+      expect((await queued()).map((p) => p.id)).toContain(waiting.post.id);
+    });
+
+    it("says which posts can still be removed", async () => {
+      const { post } = await queue();
+      expect(post.removable).toBe(true);
+      await setStatus(post.id, "PUBLISHED");
+      expect((await queued())[0].removable).toBe(false);
+    });
+
     it("never shows another workspace's posts", async () => {
       await queue();
       expect(await queued({}, strangerClient)).toEqual([]);
@@ -300,6 +334,50 @@ describe.skipIf(!hasTestDatabase)("queued posts", () => {
       await refusal("unqueue_post", { postId: post.id });
       expect((await remove(post.id)).status).toBe(409);
       expect(await queued()).toHaveLength(1);
+    });
+  });
+
+  describe("disconnecting the account", () => {
+    const connectBrand = () =>
+      connectInstagramAccount(db.prisma, owner.workspaceId, {
+        username: "brand",
+        instagramId: "ig_brand",
+        connectedAt: new Date("2025-06-01T00:00:00Z"),
+      });
+
+    async function disconnectAccount(instagramAccountId: string) {
+      const res = await disconnect(
+        new NextRequest(`${BASE_URL}/api/instagram/disconnect`, {
+          method: "POST",
+          body: JSON.stringify({ instagramAccountId }),
+        })
+      );
+      expect(res.status).toBe(200);
+    }
+
+    it("keeps its posts, so a published one cannot be queued again after reconnecting", async () => {
+      const first = await connectBrand();
+      const { post } = await queue({ instagramAccount: "brand", reference: "once" });
+      await setStatus(post.id, "PUBLISHED");
+      await disconnectAccount(first.id);
+      expect(await queued()).toEqual([
+        expect.objectContaining({ id: post.id, status: "PUBLISHED", account: { id: null, username: "brand" } }),
+      ]);
+
+      const again = await connectBrand();
+      await refusal("queue_post", carousel({ instagramAccount: "brand", reference: "once" }));
+      expect(await queued()).toHaveLength(1);
+      await disconnectAccount(again.id);
+    });
+
+    it("lets a waiting post be queued again on the reconnected account", async () => {
+      const first = await connectBrand();
+      const { post } = await queue({ instagramAccount: "brand", reference: "later" });
+      await disconnectAccount(first.id);
+      const again = await connectBrand();
+      const moved = await queue({ instagramAccount: "brand", reference: "later" });
+      expect(moved).toMatchObject({ created: false, post: { id: post.id, account: { id: again.id } } });
+      await disconnectAccount(again.id);
     });
   });
 
